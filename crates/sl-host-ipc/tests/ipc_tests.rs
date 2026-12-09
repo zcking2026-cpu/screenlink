@@ -857,3 +857,44 @@ async fn approval_wakeup_hook_and_hostd_lock_exclusion() {
     server.shutdown().await;
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn shutdown_does_not_clobber_replacement_metadata_or_socket() {
+    let dir = tempdir().unwrap();
+    let (runtime, ev_rx) = start_test_host_runtime(dir.path()).await;
+    let (server, _shutdown_rx) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        None,
+    )
+    .await
+    .expect("start HostIpcServer");
+
+    // Simulate a replacement daemon having written newer hostd-ipc.json before old shutdown finishes.
+    let mut replacement = server.metadata().clone();
+    replacement.auth_token = "f".repeat(64);
+    replacement.pid = replacement.pid.wrapping_add(1);
+    let meta_path = ipc_metadata_path(dir.path());
+    write_ipc_metadata_atomic(&meta_path, &replacement).expect("write replacement metadata");
+
+    #[cfg(unix)]
+    let sock_path = match &replacement.endpoint {
+        IpcEndpoint::Unix(p) => p.clone(),
+        other => panic!("expected Unix endpoint on unix, got {other:?}"),
+    };
+
+    server.shutdown().await;
+
+    let on_disk = sl_host_ipc::read_ipc_metadata(&meta_path)
+        .expect("replacement metadata must not be deleted by old server shutdown");
+    assert_eq!(on_disk.auth_token, replacement.auth_token);
+
+    #[cfg(unix)]
+    assert!(
+        sock_path.exists(),
+        "old server shutdown must not unlink Unix socket when replacement owns hostd-ipc.json"
+    );
+
+    runtime.shutdown().await;
+}

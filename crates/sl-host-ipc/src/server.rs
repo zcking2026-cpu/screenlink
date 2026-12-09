@@ -174,6 +174,7 @@ fn is_noisy_event(event: &HostIpcEvent) -> bool {
 pub struct HostIpcServer {
     config_dir: PathBuf,
     metadata: IpcMetadata,
+    bound_socket_id: Option<(u64, u64)>,
     shared: Arc<ServerShared>,
     stop_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
@@ -198,7 +199,7 @@ impl HostIpcServer {
             .as_millis() as u64;
         let device_id = runtime.local_device_info().device_id;
 
-        let (listener, endpoint) = bind_platform_listener(&config_dir).await?;
+        let (listener, endpoint, bound_socket_id) = bind_platform_listener(&config_dir).await?;
 
         let metadata = IpcMetadata {
             protocol_version: IPC_PROTOCOL_VERSION,
@@ -212,7 +213,7 @@ impl HostIpcServer {
 
         let meta_path = ipc_metadata_path(&config_dir);
         if let Err(err) = write_ipc_metadata_atomic(&meta_path, &metadata) {
-            cleanup_unix_socket(&endpoint);
+            cleanup_unix_socket(&endpoint, bound_socket_id);
             return Err(err);
         }
 
@@ -246,6 +247,7 @@ impl HostIpcServer {
         let server = Self {
             config_dir,
             metadata,
+            bound_socket_id,
             shared,
             stop_tx,
             accept_task: Some(accept_task),
@@ -285,18 +287,23 @@ impl HostIpcServer {
             await_or_abort(handle, SHUTDOWN_JOIN_GRACE).await;
         }
 
-        // Only remove hostd-ipc.json if it still belongs to this server instance.
+        // Only remove hostd-ipc.json and our Unix socket if the on-disk metadata still belongs
+        // to this server instance, so a replacement daemon's active metadata/socket are never
+        // unlinked during shutdown.
         let meta_path = ipc_metadata_path(&self.config_dir);
-        if let Ok(on_disk) = read_ipc_metadata(&meta_path) {
-            if constant_time_eq(
-                on_disk.auth_token.as_bytes(),
-                self.metadata.auth_token.as_bytes(),
-            ) {
-                let _ = std::fs::remove_file(&meta_path);
-            }
-        }
+        let owns_on_disk_files = read_ipc_metadata(&meta_path)
+            .map(|on_disk| {
+                constant_time_eq(
+                    on_disk.auth_token.as_bytes(),
+                    self.metadata.auth_token.as_bytes(),
+                )
+            })
+            .unwrap_or(false);
 
-        cleanup_unix_socket(&self.metadata.endpoint);
+        if owns_on_disk_files {
+            let _ = std::fs::remove_file(&meta_path);
+            cleanup_unix_socket(&self.metadata.endpoint, self.bound_socket_id);
+        }
     }
 }
 
@@ -327,13 +334,48 @@ async fn await_or_abort(mut handle: JoinHandle<()>, grace: Duration) {
     }
 }
 
-fn cleanup_unix_socket(endpoint: &IpcEndpoint) {
+fn cleanup_unix_socket(endpoint: &IpcEndpoint, expected_id: Option<(u64, u64)>) {
     #[cfg(unix)]
     if let IpcEndpoint::Unix(path) = endpoint {
-        let _ = std::fs::remove_file(path);
+        use std::os::unix::fs::MetadataExt;
+        if let Some((expected_dev, expected_ino)) = expected_id {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.dev() == expected_dev && meta.ino() == expected_ino {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
-    let _ = endpoint;
+    let _ = (endpoint, expected_id);
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum SocketProbeOutcome {
+    AlreadyRunning,
+    StaleDeadSocket,
+}
+
+/// Classifies the outcome of probing an existing Unix domain socket with a bounded connect.
+///
+/// Only definitive dead-socket errors (`ConnectionRefused`, `NotFound`) permit unlinking;
+/// timeouts and `WouldBlock` are treated as an active busy daemon (`AlreadyRunning`), and
+/// unexpected I/O errors (e.g. `PermissionDenied`) are propagated without touching the file.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn classify_unix_socket_probe(
+    probe_result: Result<std::io::Result<()>, tokio::time::error::Elapsed>,
+) -> Result<SocketProbeOutcome, std::io::Error> {
+    match probe_result {
+        Ok(Ok(())) | Err(_) => Ok(SocketProbeOutcome::AlreadyRunning),
+        Ok(Err(err)) => match err.kind() {
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => {
+                Ok(SocketProbeOutcome::StaleDeadSocket)
+            }
+            std::io::ErrorKind::WouldBlock => Ok(SocketProbeOutcome::AlreadyRunning),
+            _ => Err(err),
+        },
+    }
 }
 
 #[cfg(unix)]
@@ -344,8 +386,8 @@ type PlatformListener = tokio::net::TcpListener;
 #[cfg(unix)]
 async fn bind_platform_listener(
     config_dir: &std::path::Path,
-) -> Result<(PlatformListener, IpcEndpoint), HostIpcError> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+) -> Result<(PlatformListener, IpcEndpoint, Option<(u64, u64)>), HostIpcError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     let sock_path = crate::paths::resolve_unix_socket_path(config_dir)?;
     if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
@@ -356,16 +398,20 @@ async fn bind_platform_listener(
             )));
         }
         if meta.file_type().is_socket() {
-            match tokio::time::timeout(
+            let probe_res = tokio::time::timeout(
                 Duration::from_millis(250),
                 tokio::net::UnixStream::connect(&sock_path),
             )
             .await
-            {
-                Ok(Ok(_live_stream)) => return Err(HostIpcError::AlreadyRunning),
-                _ => {
-                    std::fs::remove_file(&sock_path)?;
-                }
+            .map(|res| res.map(|_live_stream| ()));
+
+            match classify_unix_socket_probe(probe_res)? {
+                SocketProbeOutcome::AlreadyRunning => return Err(HostIpcError::AlreadyRunning),
+                SocketProbeOutcome::StaleDeadSocket => match std::fs::remove_file(&sock_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                },
             }
         } else {
             return Err(HostIpcError::InvalidPath(format!(
@@ -377,16 +423,21 @@ async fn bind_platform_listener(
 
     let listener = tokio::net::UnixListener::bind(&sock_path)?;
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
-    Ok((listener, IpcEndpoint::Unix(sock_path)))
+    let bound_meta = std::fs::symlink_metadata(&sock_path)?;
+    Ok((
+        listener,
+        IpcEndpoint::Unix(sock_path),
+        Some((bound_meta.dev(), bound_meta.ino())),
+    ))
 }
 
 #[cfg(not(unix))]
 async fn bind_platform_listener(
     _config_dir: &std::path::Path,
-) -> Result<(PlatformListener, IpcEndpoint), HostIpcError> {
+) -> Result<(PlatformListener, IpcEndpoint, Option<(u64, u64)>), HostIpcError> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    Ok((listener, IpcEndpoint::Tcp(addr.to_string())))
+    Ok((listener, IpcEndpoint::Tcp(addr.to_string()), None))
 }
 
 async fn run_accept_loop(
@@ -848,5 +899,61 @@ async fn dispatch_request(
             // frame has been flushed to the client socket.
             Ok(IpcResponsePayload::Ack)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[tokio::test]
+    async fn classify_unix_socket_probe_only_treats_refused_or_not_found_as_stale() {
+        assert_eq!(
+            classify_unix_socket_probe(Ok(Ok(()))).unwrap(),
+            SocketProbeOutcome::AlreadyRunning
+        );
+
+        let elapsed = tokio::time::timeout(Duration::from_nanos(1), std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            classify_unix_socket_probe(Err(elapsed)).unwrap(),
+            SocketProbeOutcome::AlreadyRunning
+        );
+
+        assert_eq!(
+            classify_unix_socket_probe(Ok(Err(std::io::Error::new(
+                ErrorKind::WouldBlock,
+                "backlog full"
+            ))))
+            .unwrap(),
+            SocketProbeOutcome::AlreadyRunning
+        );
+
+        assert_eq!(
+            classify_unix_socket_probe(Ok(Err(std::io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "stale socket"
+            ))))
+            .unwrap(),
+            SocketProbeOutcome::StaleDeadSocket
+        );
+
+        assert_eq!(
+            classify_unix_socket_probe(Ok(Err(std::io::Error::new(
+                ErrorKind::NotFound,
+                "gone"
+            ))))
+            .unwrap(),
+            SocketProbeOutcome::StaleDeadSocket
+        );
+
+        let perm_err = classify_unix_socket_probe(Ok(Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "permission denied",
+        ))))
+        .expect_err("PermissionDenied must propagate without unlinking");
+        assert_eq!(perm_err.kind(), ErrorKind::PermissionDenied);
     }
 }
