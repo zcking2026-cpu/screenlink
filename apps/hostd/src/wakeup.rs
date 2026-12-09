@@ -1,15 +1,18 @@
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sl_core::HostApprovalRequest;
 use sl_host_ipc::paths::{default_config_dir, find_companion_binary, paths_equal};
 use sl_host_ipc::ApprovalWakeupHook;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub const APPROVAL_WAKEUP_COOLDOWN: Duration = Duration::from_secs(3);
+pub const APPROVAL_NOTICES_LOG_FILE: &str = "hostd-approvals.log";
 
 #[cfg_attr(not(unix), allow(dead_code))]
 const PROMPT_LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(5);
@@ -97,14 +100,20 @@ impl ApprovalWakeup {
     }
 }
 
+pub fn approval_notices_log_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(APPROVAL_NOTICES_LOG_FILE)
+}
+
 pub fn build_approval_wakeup_hook(config_dir: PathBuf) -> ApprovalWakeupHook {
     let custom_config_dir = effective_custom_config_dir(&config_dir);
+    let config_dir_for_launcher = config_dir.clone();
+    let config_dir_for_fallback = config_dir;
     let wakeup = Arc::new(ApprovalWakeup::with_hooks(
         APPROVAL_WAKEUP_COOLDOWN,
         Instant::now,
         move || resolve_desktop_launch_command(custom_config_dir.as_deref()),
-        spawn_detached_wakeup,
-        log_cli_approval_instructions,
+        move |launch, req| spawn_detached_wakeup(&config_dir_for_launcher, launch, req),
+        move |req| log_cli_approval_instructions(&config_dir_for_fallback, req),
     ));
 
     Arc::new(move |req| {
@@ -218,9 +227,7 @@ fn resolve_desktop_launch_command(custom_config_dir: Option<&Path>) -> Option<Wa
     // 3. Linux desktop binary only when a graphical display session is present.
     #[cfg(target_os = "linux")]
     {
-        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if !has_display {
+        if !has_linux_graphical_display() {
             return None;
         }
         find_companion_binary("screenlink-desktop").map(|bin| WakeupLaunchCommand {
@@ -241,7 +248,12 @@ fn resolve_desktop_launch_command(custom_config_dir: Option<&Path>) -> Option<Wa
     }
 }
 
-fn spawn_detached_wakeup(launch: WakeupLaunchCommand, req: &HostApprovalRequest) {
+fn spawn_detached_wakeup(
+    config_dir: &Path,
+    launch: WakeupLaunchCommand,
+    req: &HostApprovalRequest,
+) {
+    let config_dir_for_thread = config_dir.to_path_buf();
     let req_for_thread = req.clone();
     let spawn_res = std::thread::Builder::new()
         .name("hostd-wakeup".to_string())
@@ -278,7 +290,13 @@ fn spawn_detached_wakeup(launch: WakeupLaunchCommand, req: &HostApprovalRequest)
                         "launched desktop approval prompt"
                     );
                     #[cfg(unix)]
-                    reap_unix_wakeup_child(child, started, &launch.program, &req_for_thread);
+                    reap_unix_wakeup_child(
+                        child,
+                        started,
+                        &launch.program,
+                        &config_dir_for_thread,
+                        &req_for_thread,
+                    );
                     #[cfg(not(unix))]
                     let _ = (child, started);
                 }
@@ -289,14 +307,14 @@ fn spawn_detached_wakeup(launch: WakeupLaunchCommand, req: &HostApprovalRequest)
                         request_id = req_for_thread.request_id,
                         "failed to launch desktop approval prompt"
                     );
-                    log_cli_approval_instructions(&req_for_thread);
+                    log_cli_approval_instructions(&config_dir_for_thread, &req_for_thread);
                 }
             }
         });
 
     if let Err(err) = spawn_res {
         warn!(%err, request_id = req.request_id, "failed to spawn approval wakeup thread");
-        log_cli_approval_instructions(req);
+        log_cli_approval_instructions(config_dir, req);
     }
 }
 
@@ -310,6 +328,7 @@ fn reap_unix_wakeup_child(
     mut child: std::process::Child,
     started: Instant,
     program: &Path,
+    config_dir: &Path,
     req: &HostApprovalRequest,
 ) {
     match child.wait() {
@@ -325,7 +344,7 @@ fn reap_unix_wakeup_child(
                     "desktop approval prompt exited with non-zero status"
                 );
                 if should_log_cli_fallback_on_exit(status.success(), elapsed) {
-                    log_cli_approval_instructions(req);
+                    log_cli_approval_instructions(config_dir, req);
                 }
             }
         }
@@ -340,7 +359,322 @@ fn reap_unix_wakeup_child(
     }
 }
 
-fn log_cli_approval_instructions(req: &HostApprovalRequest) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApprovalCliCommands {
+    allow_trust: String,
+    allow_once: String,
+    reject: String,
+}
+
+fn quote_cli_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+
+    #[cfg(windows)]
+    {
+        let needs_quotes = raw.is_empty()
+            || raw.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '"' | '\''
+                            | '&'
+                            | '|'
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                            | '^'
+                            | '%'
+                            | '$'
+                            | '`'
+                            | ';'
+                            | ','
+                            | '!'
+                            | '*'
+                            | '?'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                    )
+            });
+        if !needs_quotes {
+            return raw.into_owned();
+        }
+
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('"');
+        let mut pending_backslashes = 0usize;
+        for ch in raw.chars() {
+            if ch == '\\' {
+                pending_backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(pending_backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                pending_backslashes = 0;
+                out.push('"');
+            } else {
+                for _ in 0..pending_backslashes {
+                    out.push('\\');
+                }
+                pending_backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(pending_backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    #[cfg(not(windows))]
+    {
+        let needs_quotes = raw.is_empty()
+            || raw.starts_with('~')
+            || raw.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '\'' | '"'
+                            | '\\'
+                            | '$'
+                            | '`'
+                            | '&'
+                            | '|'
+                            | ';'
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                            | '*'
+                            | '?'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '!'
+                            | '#'
+                            | '='
+                            | '%'
+                    )
+            });
+        if !needs_quotes {
+            return raw.into_owned();
+        }
+
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('\'');
+        for ch in raw.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
+    }
+}
+
+fn format_approval_cli_commands(config_dir: &Path, request_id: u64) -> ApprovalCliCommands {
+    let config_suffix = match effective_custom_config_dir(config_dir) {
+        Some(custom_dir) => format!(" --config-dir {}", quote_cli_path(&custom_dir)),
+        None => String::new(),
+    };
+
+    ApprovalCliCommands {
+        allow_trust: format!(
+            "screenlink-hostd approve allow {request_id} --trust{config_suffix}"
+        ),
+        allow_once: format!("screenlink-hostd approve allow {request_id}{config_suffix}"),
+        reject: format!("screenlink-hostd approve reject {request_id}{config_suffix}"),
+    }
+}
+
+fn sanitize_notice_field(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn format_utc_timestamp(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_unix_secs_utc(secs)
+}
+
+fn format_unix_secs_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn open_approval_notices_log(log_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut create_opts = OpenOptions::new();
+    create_opts.append(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        create_opts.mode(0o600);
+    }
+
+    match create_opts.open(log_path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(file)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            OpenOptions::new().append(true).open(log_path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn append_approval_notice_log(
+    config_dir: &Path,
+    req: &HostApprovalRequest,
+    cmds: &ApprovalCliCommands,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(config_dir)?;
+    let log_path = approval_notices_log_path(config_dir);
+    let mut file = open_approval_notices_log(&log_path)?;
+
+    let timestamp = format_utc_timestamp(SystemTime::now());
+    let peer = sanitize_notice_field(&req.display_name);
+    let short_code = sanitize_notice_field(&req.short_code);
+    let remote_ip = sanitize_notice_field(&req.remote_ip);
+
+    let entry = format!(
+        "[{timestamp}] incoming connection requires approval \
+         (request_id={id} peer=\"{peer}\" short_code={short_code} remote_ip={remote_ip} \
+         expires_in_secs={expires} has_active_session={has_active})\n  \
+         {allow_trust}\n  \
+         {allow_once}\n  \
+         {reject}\n",
+        id = req.request_id,
+        expires = req.expires_in_secs,
+        has_active = req.has_active_session,
+        allow_trust = cmds.allow_trust,
+        allow_once = cmds.allow_once,
+        reject = cmds.reject,
+    );
+    file.write_all(entry.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_graphical_display() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn format_desktop_notification_summary(
+    req: &HostApprovalRequest,
+    cmds: &ApprovalCliCommands,
+) -> String {
+    let peer = sanitize_notice_field(&req.display_name);
+    let short_code = sanitize_notice_field(&req.short_code);
+    let remote_ip = sanitize_notice_field(&req.remote_ip);
+    format!(
+        "来自 {peer} ({short_code}, {remote_ip}) 的连接请求 #{id}（{expires}s 后过期）。运行：{allow_once}",
+        id = req.request_id,
+        expires = req.expires_in_secs,
+        allow_once = cmds.allow_once,
+    )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_notification_osascript_args(summary: &str) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        r#"display notification (item 1 of argv) with title "ScreenLink""#.to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        summary.to_string(),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn send_best_effort_desktop_notification(req: &HostApprovalRequest, cmds: &ApprovalCliCommands) {
+    if !has_linux_graphical_display() {
+        return;
+    }
+    let summary = format_desktop_notification_summary(req, cmds);
+    if !cfg!(test) {
+        let _ = std::thread::Builder::new()
+            .name("hostd-notify".to_string())
+            .spawn(move || {
+                let mut cmd = Command::new("notify-send");
+                cmd.args(["ScreenLink 远程控制请求", &summary])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Ok(mut child) = cmd.spawn() {
+                    let _ = child.wait();
+                }
+            });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn send_best_effort_desktop_notification(req: &HostApprovalRequest, cmds: &ApprovalCliCommands) {
+    let args = macos_notification_osascript_args(&format_desktop_notification_summary(req, cmds));
+    if !cfg!(test) {
+        let _ = std::thread::Builder::new()
+            .name("hostd-notify".to_string())
+            .spawn(move || {
+                let mut cmd = Command::new("/usr/bin/osascript");
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Ok(mut child) = cmd.spawn() {
+                    let _ = child.wait();
+                }
+            });
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn send_best_effort_desktop_notification(
+    _req: &HostApprovalRequest,
+    _cmds: &ApprovalCliCommands,
+) {
+}
+
+fn log_cli_approval_instructions(config_dir: &Path, req: &HostApprovalRequest) {
+    let cmds = format_approval_cli_commands(config_dir, req.request_id);
+    let log_path = approval_notices_log_path(config_dir);
+
     warn!(
         request_id = req.request_id,
         peer = %req.display_name,
@@ -348,12 +682,26 @@ fn log_cli_approval_instructions(req: &HostApprovalRequest) {
         remote_ip = %req.remote_ip,
         expires_in_secs = req.expires_in_secs,
         has_active_session = req.has_active_session,
+        notices_log = %log_path.display(),
         "incoming connection requires approval (no desktop GUI attached). Run one of:\n  \
-         screenlink-hostd approve allow {id} --trust\n  \
-         screenlink-hostd approve allow {id}\n  \
-         screenlink-hostd approve reject {id}",
-        id = req.request_id,
+         {allow_trust}\n  \
+         {allow_once}\n  \
+         {reject}",
+        allow_trust = cmds.allow_trust,
+        allow_once = cmds.allow_once,
+        reject = cmds.reject,
     );
+
+    if let Err(err) = append_approval_notice_log(config_dir, req, &cmds) {
+        debug!(
+            %err,
+            path = %log_path.display(),
+            request_id = req.request_id,
+            "failed to append approval notice log"
+        );
+    }
+
+    send_best_effort_desktop_notification(req, &cmds);
 }
 
 #[cfg(test)]
@@ -557,5 +905,97 @@ mod tests {
             false,
             PROMPT_LAUNCH_FAILURE_WINDOW + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn headless_approval_notice_writes_log_with_custom_config_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let custom_dir = tmp.path().join("custom config dir");
+        let req1 = sample_request(42);
+        let mut req2 = sample_request(43);
+        req2.display_name = "Second\nPeer".to_string();
+
+        log_cli_approval_instructions(&custom_dir, &req1);
+        log_cli_approval_instructions(&custom_dir, &req2);
+
+        let log_path = approval_notices_log_path(&custom_dir);
+        assert_eq!(log_path, custom_dir.join(APPROVAL_NOTICES_LOG_FILE));
+        let contents = std::fs::read_to_string(&log_path).expect("read hostd-approvals.log");
+
+        let quoted_dir = quote_cli_path(&custom_dir);
+        #[cfg(windows)]
+        assert!(
+            quoted_dir.starts_with('"') && quoted_dir.ends_with('"'),
+            "Windows custom dir with spaces must be double-quoted: {quoted_dir}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            quoted_dir.starts_with('\'') && quoted_dir.ends_with('\''),
+            "Unix custom dir with spaces must be single-quoted: {quoted_dir}"
+        );
+
+        let expected_allow_trust =
+            format!("screenlink-hostd approve allow 42 --trust --config-dir {quoted_dir}");
+        let expected_allow_once =
+            format!("screenlink-hostd approve allow 42 --config-dir {quoted_dir}");
+        let expected_reject =
+            format!("screenlink-hostd approve reject 42 --config-dir {quoted_dir}");
+
+        assert!(contents.contains("request_id=42"));
+        assert!(contents.contains("peer=\"Test Controller\""));
+        assert!(contents.contains("short_code=1111-1111-1111"));
+        assert!(contents.contains("remote_ip=192.168.1.50"));
+        assert!(contents.contains("expires_in_secs=60"));
+        assert!(contents.contains(&expected_allow_trust));
+        assert!(contents.contains(&expected_allow_once));
+        assert!(contents.contains(&expected_reject));
+
+        // Second notice must be appended without overwriting the first and with control chars sanitized.
+        assert!(contents.contains("request_id=43"));
+        assert!(contents.contains("peer=\"Second Peer\""));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path)
+                .expect("log metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "hostd-approvals.log must be created with 0600 permissions, got {mode:04o}"
+            );
+        }
+
+        // Default config dir omits `--config-dir`.
+        let default_cmds = format_approval_cli_commands(&default_config_dir(), 99);
+        assert_eq!(
+            default_cmds.allow_trust,
+            "screenlink-hostd approve allow 99 --trust"
+        );
+        assert_eq!(default_cmds.allow_once, "screenlink-hostd approve allow 99");
+        assert_eq!(default_cmds.reject, "screenlink-hostd approve reject 99");
+    }
+
+    #[test]
+    fn utc_timestamp_and_macos_osascript_args_are_well_formed() {
+        assert_eq!(format_unix_secs_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_secs_utc(1_709_251_199), "2024-02-29T23:59:59Z");
+
+        let mut req = sample_request(77);
+        req.display_name = r#"Evil" & do shell script "id""#.to_string();
+        let cmds = format_approval_cli_commands(&default_config_dir(), req.request_id);
+        let summary = format_desktop_notification_summary(&req, &cmds);
+        let args = macos_notification_osascript_args(&summary);
+
+        // Untrusted display_name must appear only in the trailing argv payload, never in `-e` source.
+        assert_eq!(args.last().map(String::as_str), Some(summary.as_str()));
+        for script_part in &args[..args.len() - 1] {
+            assert!(
+                !script_part.contains("do shell script"),
+                "AppleScript source must never interpolate untrusted peer name: {script_part}"
+            );
+        }
     }
 }

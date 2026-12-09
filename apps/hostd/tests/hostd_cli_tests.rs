@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sl_core::AppPreferences;
-use sl_host_ipc::paths::ipc_metadata_path;
+use sl_host_ipc::paths::{acquire_hostd_lock, ipc_metadata_path};
 use sl_identity::{TrustedPeerRecord, TrustedPeerStore};
 use sl_protocol::{DeviceId, OsKind};
 use tempfile::tempdir;
@@ -351,6 +351,81 @@ fn hostd_trust_list_and_revoke_work_offline_when_daemon_stopped() {
     assert!(list2_out.status.success());
     let peers_after: Value = serde_json::from_slice(&list2_out.stdout).expect("valid trust JSON");
     assert_eq!(peers_after, serde_json::json!([]));
+}
+
+#[test]
+fn hostd_trust_revoke_refuses_offline_mutation_while_hostd_lock_is_held() {
+    let dir = tempdir().expect("tempdir");
+    prepare_isolated_config_dir(dir.path());
+
+    let peer_id = DeviceId::from_bytes([0x55; 32]);
+    let trusted_path = dir.path().join("trusted_peers.json");
+    let mut store = TrustedPeerStore::load(trusted_path.clone()).expect("load trusted peers");
+    store
+        .trust(TrustedPeerRecord {
+            device_id: peer_id.clone(),
+            display_name: "Race Window Peer".to_string(),
+            os_kind: OsKind::Linux,
+            trusted_at_unix: 1_700_000_000,
+            last_connected_at_unix: 1_700_000_200,
+            last_ip: "192.168.1.120".to_string(),
+        })
+        .expect("trust peer");
+    let before_bytes = std::fs::read(&trusted_path).expect("read trusted_peers.json before");
+
+    // Simulate a daemon that holds hostd.lock during startup/shutdown with no hostd-ipc.json ready.
+    let lock = acquire_hostd_lock(dir.path()).expect("acquire hostd.lock");
+    assert!(
+        !ipc_metadata_path(dir.path()).exists(),
+        "hostd-ipc.json must be absent for startup/shutdown race test"
+    );
+
+    let mut revoke_cmd = hostd_cmd();
+    revoke_cmd
+        .arg("trust")
+        .arg("revoke")
+        .arg(peer_id.as_str())
+        .arg("--config-dir")
+        .arg(dir.path());
+    let revoke_out = run_with_timeout(revoke_cmd, Duration::from_secs(5));
+    assert!(
+        !revoke_out.status.success(),
+        "trust revoke must fail when hostd.lock is held and IPC is unreachable"
+    );
+    let stderr = String::from_utf8_lossy(&revoke_out.stderr);
+    assert!(
+        stderr.contains("hostd.lock is held") && stderr.to_ascii_lowercase().contains("retry"),
+        "expected clear retryable lock error, got stderr: {stderr}"
+    );
+
+    let after_bytes = std::fs::read(&trusted_path).expect("read trusted_peers.json after");
+    assert_eq!(
+        after_bytes, before_bytes,
+        "trusted_peers.json must remain untouched while hostd.lock is held"
+    );
+    let reloaded = TrustedPeerStore::load(trusted_path.clone()).expect("reload trusted peers");
+    assert!(
+        reloaded.is_trusted(&peer_id),
+        "peer must remain trusted on disk when revoke fails due to held lock"
+    );
+
+    // Releasing the lock allows offline revoke to succeed cleanly.
+    drop(lock);
+    let mut retry_cmd = hostd_cmd();
+    retry_cmd
+        .arg("trust")
+        .arg("revoke")
+        .arg(peer_id.as_str())
+        .arg("--config-dir")
+        .arg(dir.path());
+    let retry_out = run_with_timeout(retry_cmd, Duration::from_secs(5));
+    assert!(
+        retry_out.status.success(),
+        "trust revoke should succeed once hostd.lock is released: {}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    let reloaded_after = TrustedPeerStore::load(trusted_path).expect("reload after revoke");
+    assert!(!reloaded_after.is_trusted(&peer_id));
 }
 
 #[test]

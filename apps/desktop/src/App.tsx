@@ -60,6 +60,23 @@ function mapIncomingSession(
   };
 }
 
+function arePreferencesEqual(a: AppPreferences, b: AppPreferences): boolean {
+  return (
+    a.display_name === b.display_name &&
+    a.quic_port === b.quic_port &&
+    a.discovery_port === b.discovery_port &&
+    a.target_fps === b.target_fps &&
+    a.default_quality === b.default_quality &&
+    a.default_resolution === b.default_resolution &&
+    a.clipboard_enabled === b.clipboard_enabled &&
+    a.map_cmd_to_ctrl === b.map_cmd_to_ctrl &&
+    a.receive_dir === b.receive_dir &&
+    a.theme === b.theme &&
+    a.allowed_roots.length === b.allowed_roots.length &&
+    a.allowed_roots.every((root, idx) => root === b.allowed_roots[idx])
+  );
+}
+
 function MainAppWindow() {
   const [activeTab, setActiveTab] = useState<MainTab>("devices");
   const [localInfo, setLocalInfo] = useState<LocalInfoDto | null>(null);
@@ -86,22 +103,41 @@ function MainAppWindow() {
   const dismissedElevationMsgRef = useRef<string | null>(null);
   const prevDaemonConnectedRef = useRef<boolean | null>(null);
   const hostServiceBusyRef = useRef(false);
+  const daemonStateEpochRef = useRef(0);
+  const approvalDeltaEpochRef = useRef(0);
+  const prefsEpochRef = useRef(0);
   useEffect(() => {
     maxTextureSizeRef.current = probeWebGl2MaxTextureSize();
   }, []);
 
-  const applyHostServiceStatus = useCallback((status: HostServiceStatusDto) => {
-    setHostService(status);
-    if (status.daemon_connected) {
-      setApprovalQueue(status.pending_approvals);
-      setActiveIncoming(mapIncomingSession(status.active_incoming));
-    } else {
-      setApprovalQueue([]);
-      setActiveIncoming(null);
-      setPortFallback(null);
-      setElevationNotice(null);
-    }
-  }, []);
+  const applyHostServiceStatus = useCallback(
+    (
+      status: HostServiceStatusDto,
+      options?: { preserveLiveApprovalsAndIncoming?: boolean; preservePrefs?: boolean }
+    ) => {
+      setHostService(status);
+      if (!options?.preservePrefs && status.preferences !== null) {
+        prefsEpochRef.current += 1;
+        const nextPrefs = status.preferences;
+        setPrefs((prev) => (prev && arePreferencesEqual(prev, nextPrefs) ? prev : nextPrefs));
+        applyDocumentTheme(nextPrefs.theme);
+      }
+      if (status.daemon_connected) {
+        if (!options?.preserveLiveApprovalsAndIncoming) {
+          setApprovalQueue(status.pending_approvals);
+          setActiveIncoming(mapIncomingSession(status.active_incoming));
+        }
+      } else {
+        if (!options?.preserveLiveApprovalsAndIncoming) {
+          setApprovalQueue([]);
+          setActiveIncoming(null);
+        }
+        setPortFallback(null);
+        setElevationNotice(null);
+      }
+    },
+    []
+  );
 
   const refreshLocalAndPerms = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -154,48 +190,17 @@ function MainAppWindow() {
     }
   }, []);
 
-  // Initial hydration + periodic LAN peer polling
+  // Ordered startup: register event listeners FIRST, then hydrate snapshots with epoch guards,
+  // plus periodic LAN peer polling.
   useEffect(() => {
     if (!isTauriRuntime()) return;
 
-    const bootstrap = async () => {
-      await Promise.all([
-        refreshLocalAndPerms(),
-        tauriApi
-          .getHostServiceStatus()
-          .then((status) => {
-            if (prevDaemonConnectedRef.current === null) {
-              prevDaemonConnectedRef.current = status.daemon_connected;
-            }
-            applyHostServiceStatus(status);
-          })
-          .catch(() => {}),
-        refreshDiscovered(),
-        refreshTrusted(),
-        tauriApi
-          .getPreferences()
-          .then((p) => {
-            setPrefs(p);
-            applyDocumentTheme(p.theme);
-          })
-          .catch(() => {}),
-      ]);
-    };
-    void bootstrap();
-
-    const timer = window.setInterval(() => {
-      void refreshDiscovered();
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [applyHostServiceStatus, refreshLocalAndPerms, refreshDiscovered, refreshTrusted]);
-
-  // Host daemon state subscription
-  useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
 
     const handleDaemonState = (status: HostServiceStatusDto) => {
       if (!active) return;
+      daemonStateEpochRef.current += 1;
       const prevConnected = prevDaemonConnectedRef.current;
       prevDaemonConnectedRef.current = status.daemon_connected;
       applyHostServiceStatus(status);
@@ -204,40 +209,25 @@ function MainAppWindow() {
       void refreshDiscovered();
       if (status.daemon_connected && prevConnected !== true) {
         setHostServiceError(null);
-        void tauriApi
-          .getPreferences()
-          .then((p) => {
-            if (!active) return;
-            setPrefs(p);
-            applyDocumentTheme(p.theme);
-          })
-          .catch(() => {});
+        if (status.preferences === null) {
+          const fetchPrefsEpoch = prefsEpochRef.current;
+          void tauriApi
+            .getPreferences()
+            .then((p) => {
+              if (!active || prefsEpochRef.current !== fetchPrefsEpoch) return;
+              setPrefs((prev) => (prev && arePreferencesEqual(prev, p) ? prev : p));
+              applyDocumentTheme(p.theme);
+            })
+            .catch(() => {});
+        }
       }
     };
-
-    void onHostDaemonState(handleDaemonState).then((fn) => {
-      if (active) {
-        unlisten = fn;
-      } else {
-        fn();
-      }
-    });
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [applyHostServiceStatus, refreshLocalAndPerms, refreshTrusted, refreshDiscovered]);
-
-  // CoreEvent subscription
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
 
     const handleEvent = (ev: CoreEvent) => {
       if (!active) return;
 
       if ("HostApprovalRequested" in ev) {
+        approvalDeltaEpochRef.current += 1;
         const req = ev.HostApprovalRequested;
         setApprovalQueue((prev) =>
           prev.some((r) => r.request_id === req.request_id) ? prev : [...prev, req]
@@ -246,18 +236,21 @@ function MainAppWindow() {
       }
 
       if ("HostApprovalExpired" in ev) {
+        approvalDeltaEpochRef.current += 1;
         const { request_id } = ev.HostApprovalExpired;
         setApprovalQueue((prev) => prev.filter((r) => r.request_id !== request_id));
         return;
       }
 
       if ("HostApprovalResolved" in ev) {
+        approvalDeltaEpochRef.current += 1;
         const { request_id } = ev.HostApprovalResolved;
         setApprovalQueue((prev) => prev.filter((r) => r.request_id !== request_id));
         return;
       }
 
       if ("HostSessionConnected" in ev) {
+        approvalDeltaEpochRef.current += 1;
         const c = ev.HostSessionConnected;
         setActiveIncoming({
           deviceId: c.device_id,
@@ -278,6 +271,7 @@ function MainAppWindow() {
       }
 
       if ("HostSessionDisconnected" in ev) {
+        approvalDeltaEpochRef.current += 1;
         setActiveIncoming(null);
         return;
       }
@@ -334,19 +328,73 @@ function MainAppWindow() {
       }
     };
 
-    void onCoreEvent(handleEvent).then((fn) => {
-      if (active) {
-        unlisten = fn;
-      } else {
-        fn();
+    const startup = async () => {
+      const [unlistenCore, unlistenDaemon] = await Promise.all([
+        onCoreEvent(handleEvent),
+        onHostDaemonState(handleDaemonState),
+      ]);
+      if (!active) {
+        unlistenCore();
+        unlistenDaemon();
+        return;
       }
-    });
+      unlisteners.push(unlistenCore, unlistenDaemon);
 
+      const startDaemonEpoch = daemonStateEpochRef.current;
+      const startDeltaEpoch = approvalDeltaEpochRef.current;
+      const startPrefsEpoch = prefsEpochRef.current;
+
+      await Promise.all([
+        refreshLocalAndPerms(),
+        tauriApi
+          .getHostServiceStatus()
+          .then((status) => {
+            if (!active) return;
+            // A newer complete HostServiceStatusDto already arrived via onHostDaemonState.
+            if (daemonStateEpochRef.current !== startDaemonEpoch) {
+              return;
+            }
+            if (prevDaemonConnectedRef.current === null) {
+              prevDaemonConnectedRef.current = status.daemon_connected;
+            }
+            const preservePrefs = prefsEpochRef.current !== startPrefsEpoch;
+            // An approval/session delta arrived while bootstrap was in flight; never overwrite
+            // live approvalQueue / activeIncoming with the stale bootstrap snapshot.
+            if (approvalDeltaEpochRef.current !== startDeltaEpoch) {
+              applyHostServiceStatus(status, {
+                preserveLiveApprovalsAndIncoming: true,
+                preservePrefs,
+              });
+              return;
+            }
+            applyHostServiceStatus(status, { preservePrefs });
+          })
+          .catch(() => {}),
+        refreshDiscovered(),
+        refreshTrusted(),
+        tauriApi
+          .getPreferences()
+          .then((p) => {
+            if (!active || prefsEpochRef.current !== startPrefsEpoch) return;
+            setPrefs((prev) => (prev && arePreferencesEqual(prev, p) ? prev : p));
+            applyDocumentTheme(p.theme);
+          })
+          .catch(() => {}),
+      ]);
+    };
+    void startup();
+
+    const timer = window.setInterval(() => {
+      void refreshDiscovered();
+    }, 2500);
     return () => {
       active = false;
-      unlisten?.();
+      window.clearInterval(timer);
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
-  }, [refreshLocalAndPerms, refreshTrusted, refreshDiscovered]);
+  }, [applyHostServiceStatus, refreshLocalAndPerms, refreshDiscovered, refreshTrusted]);
 
   // Actions
   const runHostServiceAction = useCallback(
@@ -358,14 +406,17 @@ function MainAppWindow() {
       try {
         const prevConnected = prevDaemonConnectedRef.current;
         const next = await action();
+        daemonStateEpochRef.current += 1;
         prevDaemonConnectedRef.current = next.daemon_connected;
         applyHostServiceStatus(next);
         await Promise.all([refreshLocalAndPerms(), refreshTrusted(), refreshDiscovered()]);
-        if (next.daemon_connected && prevConnected !== true) {
+        if (next.daemon_connected && prevConnected !== true && next.preferences === null) {
+          const fetchPrefsEpoch = prefsEpochRef.current;
           await tauriApi
             .getPreferences()
             .then((p) => {
-              setPrefs(p);
+              if (prefsEpochRef.current !== fetchPrefsEpoch) return;
+              setPrefs((prev) => (prev && arePreferencesEqual(prev, p) ? prev : p));
               applyDocumentTheme(p.theme);
             })
             .catch(() => {});
@@ -490,13 +541,18 @@ function MainAppWindow() {
 
   const handleUpdatePreferences = async (next: AppPreferences) => {
     const prevTheme = prefs?.theme;
+    const commitEpoch = ++prefsEpochRef.current;
     applyDocumentTheme(next.theme);
     try {
       await tauriApi.updatePreferences(next);
-      setPrefs(next);
+      if (prefsEpochRef.current === commitEpoch) {
+        setPrefs(next);
+      }
       await refreshLocalAndPerms();
     } catch (err) {
-      applyDocumentTheme(prevTheme);
+      if (prefsEpochRef.current === commitEpoch) {
+        applyDocumentTheme(prevTheme);
+      }
       throw err;
     }
   };

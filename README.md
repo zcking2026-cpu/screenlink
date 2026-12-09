@@ -198,6 +198,8 @@ screenlink-hostd approve allow <request_id> --trust
 screenlink-hostd approve reject <request_id>
 ```
 
+> 独立后台运行且未附着 `screenlink-desktop` 时，待审批通知与可直接执行的审批命令（含自定义 `--config-dir` 参数）会追加写入 `<config_dir>/hostd-approvals.log`（Unix 权限 `0600`），并在具备桌面会话的 macOS / Linux 环境中触发系统通知提示。
+
 ---
 
 ## 测试与质量验证

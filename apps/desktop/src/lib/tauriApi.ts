@@ -99,6 +99,7 @@ export interface HostServiceStatusDto {
   service_mechanism: ServiceMechanism;
   pending_approvals: HostApprovalRequest[];
   active_incoming: ActiveIncomingSessionInfo | null;
+  preferences: AppPreferences | null;
 }
 
 export interface PortFallbackNotice {

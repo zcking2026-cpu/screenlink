@@ -7,14 +7,19 @@ use std::time::Duration;
 use sl_capture::{MockCapturer, MockCursorCapturer};
 use sl_clipboard::MockClipboard;
 use sl_core::{
-    AppPreferences, ControllerRuntime, ControllerRuntimeHooks, ControllerSessionState, CoreError,
-    CoreEvent, HostApprovalDecision, HostConfirmAction, HostDaemonRuntime, HostRuntimeHooks,
-    ManualClock, PortFallbackNotice, RawDiscoveredPeer, SystemClock,
+    ActiveIncomingSessionInfo, AppPreferences, ControllerRuntime, ControllerRuntimeHooks,
+    ControllerSessionState, CoreError, CoreEvent, HostApprovalDecision, HostApprovalRequest,
+    HostBackends, HostConfirmAction, HostDaemonRuntime, HostRuntimeHooks, HostService,
+    HostServiceConfig, ManualClock, PortFallbackNotice, RawDiscoveredPeer, SystemClock,
+    TrustedPeerInfo, PENDING_EXPIRY_MS,
 };
+use sl_identity::{DeviceIdentity, TrustedPeerStore};
 use sl_input::MockInjector;
 use sl_protocol::{
     DisplayInfo, OsKind, PermissionReport, PhysicalKeyCode, SessionCloseReason,
 };
+use sl_transfer::AllowedRootsPolicy;
+use sl_transport::{QuicTransport, QuicTransportConfig};
 use tempfile::tempdir;
 use tokio::sync::mpsc;
 
@@ -717,4 +722,419 @@ async fn passive_discovery_enable_and_port_change_work_outside_tokio_context() {
     assert_ne!(enabled_from_sync_thread.3, 0);
 
     controller.shutdown().await;
+}
+
+fn assert_admission_snapshot_consistent(
+    active_incoming: &Option<ActiveIncomingSessionInfo>,
+    pending_approvals: &[HostApprovalRequest],
+    trusted_peers: &[TrustedPeerInfo],
+) {
+    let has_active = active_incoming.is_some();
+    for req in pending_approvals {
+        assert_eq!(
+            req.has_active_session, has_active,
+            "pending approval {} reported has_active_session={}, but active_incoming.is_some()={}",
+            req.request_id, req.has_active_session, has_active
+        );
+    }
+    if let Some(active) = active_incoming {
+        if active.trusted {
+            assert!(
+                trusted_peers.iter().any(|p| p.device_id == active.device_id),
+                "active trusted session {} missing from trusted_peers in same snapshot",
+                active.device_id
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_service_snapshot_state_is_consistent_across_transitions() {
+    let host_dir = tempdir().unwrap();
+    let ctrl1_dir = tempdir().unwrap();
+    let ctrl2_dir = tempdir().unwrap();
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let host_identity = DeviceIdentity::load_or_generate(host_dir.path()).unwrap();
+    let transport = QuicTransport::bind(
+        QuicTransportConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            shared_link_rate_limit_bps: None,
+        },
+        &host_identity,
+    )
+    .expect("bind HostService transport");
+    let trusted_store = TrustedPeerStore::load(host_dir.path().join("trusted_peers.json")).unwrap();
+    let allowed_roots = AllowedRootsPolicy::new(
+        vec![host_dir.path().to_path_buf()],
+        host_dir.path().to_path_buf(),
+    )
+    .unwrap();
+    let (host_ev_tx, mut host_ev_rx) = mpsc::channel(256);
+
+    let host = HostService::start_with_backends(
+        HostServiceConfig::new(host_identity, "Direct-Host".into(), OsKind::Windows),
+        HostBackends {
+            transport,
+            trusted_store,
+            allowed_roots,
+            capturer: Box::new(MockCapturer::new(default_displays())),
+            cursor_capturer: Box::new(MockCursorCapturer::new()),
+            injector: Box::new(MockInjector::new()),
+            clipboard: Box::new(MockClipboard::new()),
+            clock: Arc::clone(&clock) as Arc<dyn sl_core::Clock>,
+        },
+        host_ev_tx,
+    )
+    .await
+    .expect("start HostService");
+    let host_port = host.local_addr().port();
+
+    // 1) Idle state.
+    let (active, pending, trusted) = host.snapshot_state().await;
+    assert!(active.is_none());
+    assert!(pending.is_empty());
+    assert!(trusted.is_empty());
+
+    let mut ctrl1_prefs = AppPreferences::for_test(ctrl1_dir.path());
+    ctrl1_prefs.display_name = "Snapshot-Ctrl-1".into();
+    let (ctrl1, _ctrl1_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl1_dir.path().to_path_buf(),
+        ctrl1_prefs,
+        ControllerRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::clone(&clock) as Arc<dyn sl_core::Clock>,
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ctrl1");
+    let ctrl1_id = ctrl1.local_device_info().device_id;
+
+    let mut ctrl2_prefs = AppPreferences::for_test(ctrl2_dir.path());
+    ctrl2_prefs.display_name = "Snapshot-Ctrl-2".into();
+    let (ctrl2, _ctrl2_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl2_dir.path().to_path_buf(),
+        ctrl2_prefs,
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Linux,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::clone(&clock) as Arc<dyn sl_core::Clock>,
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ctrl2");
+    let ctrl2_id = ctrl2.local_device_info().device_id;
+
+    // 2) Pending request for ctrl1; verify single-turn expiry recomputation & empty active/trusted.
+    let sess1 = ctrl1
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("ctrl1 connect_manual");
+    let confirm1 = tokio::spawn({
+        let s = Arc::clone(&sess1);
+        async move { s.confirm_host_identity(HostConfirmAction::ConfirmFirstUse).await }
+    });
+    let req1 = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostApprovalRequested for ctrl1");
+
+    clock.advance_ms(12_000);
+    let (active, pending, trusted) = host.snapshot_state().await;
+    assert_admission_snapshot_consistent(&active, &pending, &trusted);
+    assert!(active.is_none());
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, req1.request_id);
+    assert_eq!(pending[0].device_id, ctrl1_id);
+    assert_eq!(pending[0].expires_in_secs, 48);
+    assert!(!pending[0].has_active_session);
+    assert!(!pending[0].is_trusted_peer);
+    assert!(trusted.is_empty());
+
+    // 3) AllowAndTrust ctrl1; verify active + trusted updated atomically and pending cleared.
+    host.submit_approval(req1.request_id, HostApprovalDecision::AllowAndTrust)
+        .await
+        .expect("AllowAndTrust ctrl1");
+    confirm1.await.unwrap().unwrap();
+
+    let (active, pending, trusted) = host.snapshot_state().await;
+    assert_admission_snapshot_consistent(&active, &pending, &trusted);
+    let active_info = active.expect("ctrl1 should be active");
+    assert_eq!(active_info.device_id, ctrl1_id);
+    assert!(active_info.trusted);
+    assert!(pending.is_empty());
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(trusted[0].device_id, ctrl1_id);
+
+    // 4) Second controller queues while ctrl1 is active; snapshot_state shows consistent overlap.
+    let sess2 = ctrl2
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("ctrl2 connect_manual");
+    let confirm2 = tokio::spawn({
+        let s = Arc::clone(&sess2);
+        async move { s.confirm_host_identity(HostConfirmAction::ConfirmFirstUse).await }
+    });
+    let req2 = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostApprovalRequested for ctrl2");
+
+    let (active, pending, trusted) = host.snapshot_state().await;
+    assert_admission_snapshot_consistent(&active, &pending, &trusted);
+    assert_eq!(
+        active.as_ref().map(|a| &a.device_id),
+        Some(&ctrl1_id)
+    );
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, req2.request_id);
+    assert_eq!(pending[0].device_id, ctrl2_id);
+    assert!(pending[0].has_active_session);
+    assert_eq!(trusted.len(), 1);
+
+    // 5) Advance past pending expiry; snapshot_state sweeps expired requests in the same turn.
+    clock.advance_ms(PENDING_EXPIRY_MS + 1_000);
+    let (active, pending, trusted) = host.snapshot_state().await;
+    assert_admission_snapshot_consistent(&active, &pending, &trusted);
+    assert_eq!(
+        active.as_ref().map(|a| &a.device_id),
+        Some(&ctrl1_id)
+    );
+    assert!(pending.is_empty(), "expired request must be swept before snapshot_state");
+    assert_eq!(trusted.len(), 1);
+    let _ = confirm2.await;
+
+    // 6) Revoke ctrl1; active session and trust entry clear together.
+    assert!(host.revoke_trusted_peer(ctrl1_id).await.unwrap());
+    let (active, pending, trusted) = host.snapshot_state().await;
+    assert_admission_snapshot_consistent(&active, &pending, &trusted);
+    assert!(active.is_none());
+    assert!(pending.is_empty());
+    assert!(trusted.is_empty());
+
+    // 7) After shutdown, snapshot_state degrades gracefully to empty defaults.
+    ctrl2.shutdown().await;
+    ctrl1.shutdown().await;
+    host.shutdown().await;
+    let (active, pending, trusted) = host.snapshot_state().await;
+    assert!(active.is_none());
+    assert!(pending.is_empty());
+    assert!(trusted.is_empty());
+}
+
+#[tokio::test]
+async fn host_daemon_snapshot_stays_consistent_across_remote_transitions() {
+    let host_dir = tempdir().unwrap();
+    let ctrl1_dir = tempdir().unwrap();
+    let ctrl2_dir = tempdir().unwrap();
+
+    let (host_daemon, mut host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        AppPreferences::for_test(host_dir.path()),
+        HostRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start HostDaemonRuntime");
+    let host_daemon = Arc::new(host_daemon);
+    let host_port = host_daemon.local_device_info().quic_port;
+
+    let (ctrl1, _ctrl1_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl1_dir.path().to_path_buf(),
+        AppPreferences::for_test(ctrl1_dir.path()),
+        ControllerRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ctrl1");
+    let ctrl1_id = ctrl1.local_device_info().device_id;
+
+    let (ctrl2, _ctrl2_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl2_dir.path().to_path_buf(),
+        AppPreferences::for_test(ctrl2_dir.path()),
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Linux,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ctrl2");
+    let ctrl2_id = ctrl2.local_device_info().device_id;
+
+    // Establish trusted active session for ctrl1.
+    let sess1 = ctrl1
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("ctrl1 initial connect");
+    let confirm1 = tokio::spawn({
+        let s = Arc::clone(&sess1);
+        async move { s.confirm_host_identity(HostConfirmAction::ConfirmFirstUse).await }
+    });
+    let req1 = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostApprovalRequested for ctrl1");
+    host_daemon
+        .submit_host_approval(req1.request_id, HostApprovalDecision::AllowAndTrust)
+        .await
+        .expect("AllowAndTrust ctrl1");
+    confirm1.await.unwrap().unwrap();
+    recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostSessionConnected { device_id, .. } if *device_id == ctrl1_id => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("HostSessionConnected for ctrl1");
+
+    // Queue pending request from ctrl2 while ctrl1 is active so active/pending cross-fields are observable.
+    let sess2 = ctrl2
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("ctrl2 connect");
+    let confirm2 = tokio::spawn({
+        let s = Arc::clone(&sess2);
+        async move { s.confirm_host_identity(HostConfirmAction::ConfirmFirstUse).await }
+    });
+    let req2 = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostApprovalRequested for ctrl2");
+    assert_eq!(req2.device_id, ctrl2_id);
+
+    // Concurrently poll HostDaemonRuntime::snapshot() while remote disconnect & trusted auto-admit
+    // reconnect transitions execute directly inside AdmissionActor.
+    let stop_poller = Arc::new(AtomicBool::new(false));
+    let poller = tokio::spawn({
+        let host_daemon = Arc::clone(&host_daemon);
+        let stop_poller = Arc::clone(&stop_poller);
+        async move {
+            let mut snapshots_checked = 0usize;
+            while !stop_poller.load(Ordering::Relaxed) {
+                let snap = host_daemon.snapshot().await;
+                assert_admission_snapshot_consistent(
+                    &snap.active_incoming,
+                    &snap.pending_approvals,
+                    &snap.trusted_peers,
+                );
+                snapshots_checked += 1;
+                tokio::task::yield_now().await;
+            }
+            snapshots_checked
+        }
+    });
+
+    // Transition 1: remote disconnect of ctrl1 while ctrl2 stays pending.
+    ctrl1
+        .close_controller_session(sess1.session_id(), SessionCloseReason::UserDisconnected)
+        .await
+        .expect("close ctrl1 session");
+    recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostSessionDisconnected { device_id, .. } if *device_id == ctrl1_id => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("HostSessionDisconnected for ctrl1");
+
+    let snap_idle = host_daemon.snapshot().await;
+    assert_admission_snapshot_consistent(
+        &snap_idle.active_incoming,
+        &snap_idle.pending_approvals,
+        &snap_idle.trusted_peers,
+    );
+    assert!(snap_idle.active_incoming.is_none());
+    assert_eq!(snap_idle.pending_approvals.len(), 1);
+    assert_eq!(snap_idle.pending_approvals[0].device_id, ctrl2_id);
+    assert!(!snap_idle.pending_approvals[0].has_active_session);
+    assert_eq!(snap_idle.trusted_peers.len(), 1);
+    assert_eq!(snap_idle.trusted_peers[0].device_id, ctrl1_id);
+
+    // Transition 2: trusted ctrl1 reconnects and auto-admits while ctrl2 is still pending.
+    let sess1_reconnected = ctrl1
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("ctrl1 trusted reconnect");
+    assert_eq!(sess1_reconnected.state(), ControllerSessionState::Active);
+    recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostSessionConnected { device_id, .. } if *device_id == ctrl1_id => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("HostSessionConnected for trusted ctrl1 reconnect");
+
+    let snap_reconnected = host_daemon.snapshot().await;
+    assert_admission_snapshot_consistent(
+        &snap_reconnected.active_incoming,
+        &snap_reconnected.pending_approvals,
+        &snap_reconnected.trusted_peers,
+    );
+    assert_eq!(
+        snap_reconnected.active_incoming.as_ref().map(|a| &a.device_id),
+        Some(&ctrl1_id)
+    );
+    assert_eq!(snap_reconnected.pending_approvals.len(), 1);
+    assert_eq!(snap_reconnected.pending_approvals[0].device_id, ctrl2_id);
+    assert!(snap_reconnected.pending_approvals[0].has_active_session);
+    assert_eq!(snap_reconnected.trusted_peers.len(), 1);
+
+    // Transition 3: revoke trusted peer ctrl1 while ctrl2 remains pending.
+    assert!(host_daemon.revoke_trusted_peer(ctrl1_id).await.unwrap());
+
+    stop_poller.store(true, Ordering::Relaxed);
+    let snapshots_checked = poller.await.expect("snapshot poller task must not panic");
+    assert!(
+        snapshots_checked > 0,
+        "concurrent snapshot poller should observe transitions"
+    );
+
+    let snap_final = host_daemon.snapshot().await;
+    assert_admission_snapshot_consistent(
+        &snap_final.active_incoming,
+        &snap_final.pending_approvals,
+        &snap_final.trusted_peers,
+    );
+    assert!(snap_final.active_incoming.is_none());
+    assert_eq!(snap_final.pending_approvals.len(), 1);
+    assert_eq!(snap_final.pending_approvals[0].device_id, ctrl2_id);
+    assert!(!snap_final.pending_approvals[0].has_active_session);
+    assert!(snap_final.trusted_peers.is_empty());
+
+    ctrl2.shutdown().await;
+    let _ = confirm2.await;
+    ctrl1.shutdown().await;
+    host_daemon.shutdown().await;
 }

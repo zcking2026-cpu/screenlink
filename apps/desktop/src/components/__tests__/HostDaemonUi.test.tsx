@@ -77,9 +77,16 @@ afterEach(() => {
   }
   mockInvoke.mockReset();
   mockListeners.clear();
+  document.documentElement.removeAttribute("data-theme");
   delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   vi.restoreAllMocks();
 });
+
+async function flushAsync(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
 
 function findButtonByText(container: HTMLElement, text: string): HTMLButtonElement | null {
   const buttons = Array.from(container.querySelectorAll("button"));
@@ -145,6 +152,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       service_mechanism: "MacOsLaunchAgent",
       pending_approvals: [],
       active_incoming: null,
+      preferences: null,
     };
 
     const { container } = mount(
@@ -199,6 +207,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       service_mechanism: "MacOsLaunchAgent",
       pending_approvals: [],
       active_incoming: null,
+      preferences: basePrefs,
     };
 
     const { container } = mount(
@@ -253,6 +262,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       service_mechanism: "MacOsLaunchAgent",
       pending_approvals: [],
       active_incoming: null,
+      preferences: basePrefs,
     };
 
     const { container } = mount(
@@ -321,6 +331,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       service_mechanism: "WindowsRegistryRun",
       pending_approvals: [],
       active_incoming: null,
+      preferences: null,
     };
 
     const first = mount(
@@ -402,6 +413,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       service_mechanism: "LinuxSystemdUser",
       pending_approvals: [],
       active_incoming: null,
+      preferences: null,
     };
 
     const sidebarTree = mount(
@@ -482,6 +494,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
         remote_ip: "192.168.1.20",
         trusted: true,
       },
+      preferences: basePrefs,
     };
 
     mockInvoke.mockImplementation(async (cmd: string) => {
@@ -504,10 +517,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     });
 
     const { container } = mount(<App />);
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await flushAsync();
 
     // Cold-start snapshot hydrates both pending approval modal and active incoming badge
     expect(container.querySelector('[role="dialog"][aria-label="远程控制授权请求"]')).not.toBeNull();
@@ -529,6 +539,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
         daemon_pid: null,
         pending_approvals: [],
         active_incoming: null,
+        preferences: null,
       } satisfies HostServiceStatusDto);
       await Promise.resolve();
     });
@@ -556,6 +567,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       service_mechanism: "MacOsLaunchAgent",
       pending_approvals: [],
       active_incoming: null,
+      preferences: basePrefs,
     };
 
     const runningTree = mount(
@@ -611,6 +623,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       autostart_installed: false,
       path_mismatch: false,
       registered_binary_path: null,
+      preferences: null,
     };
 
     const stoppedTree = mount(
@@ -658,6 +671,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       service_mechanism: "MacOsLaunchAgent",
       pending_approvals: [],
       active_incoming: null,
+      preferences: null,
     };
 
     mockInvoke.mockImplementation(async (cmd: string) => {
@@ -682,10 +696,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     });
 
     const { container } = mount(<App />);
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await flushAsync();
 
     // Switch to "已信任设备" tab before triggering Sidebar start action.
     const trustedTabBtn = findButtonByText(container, "已信任设备");
@@ -755,5 +766,294 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
 
     await clickElement(findButtonByText(container, "偏好设置")!);
     expect(container.textContent).not.toContain(expectedMsg);
+  });
+
+  it("app_syncs_preferences_from_host_daemon_state_for_two_client_edits_without_clobbering", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const initialPrefs: AppPreferences = {
+      ...basePrefs,
+      quic_port: 27890,
+      allowed_roots: ["/a"],
+      theme: "light",
+      map_cmd_to_ctrl: true,
+    };
+
+    const initialStatus: HostServiceStatusDto = {
+      daemon_connected: true,
+      daemon_pid: 4321,
+      autostart_installed: true,
+      path_mismatch: false,
+      hostd_binary_found: true,
+      hostd_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      registered_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      service_mechanism: "MacOsLaunchAgent",
+      pending_approvals: [],
+      active_incoming: null,
+      preferences: initialPrefs,
+    };
+
+    const savedUpdates: AppPreferences[] = [];
+    mockInvoke.mockImplementation(async (cmd: string, args?: { prefs?: AppPreferences }) => {
+      switch (cmd) {
+        case "get_host_service_status":
+          return initialStatus;
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return initialPrefs;
+        case "update_preferences":
+          if (args?.prefs) {
+            savedUpdates.push(args.prefs);
+          }
+          return undefined;
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+
+    // Client A updates preferences while Client B stays daemon_connected: true.
+    const remoteUpdatedPrefs: AppPreferences = {
+      ...initialPrefs,
+      quic_port: 29000,
+      allowed_roots: ["/a", "/b"],
+      theme: "dark",
+    };
+    await act(async () => {
+      emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
+        ...initialStatus,
+        preferences: remoteUpdatedPrefs,
+      } satisfies HostServiceStatusDto);
+    });
+    await flushAsync();
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+
+    // Navigate to "偏好设置" and toggle unrelated Cmd <-> Ctrl switch.
+    const prefsTabBtn = findButtonByText(container, "偏好设置");
+    expect(prefsTabBtn).not.toBeNull();
+    await clickElement(prefsTabBtn!);
+    expect(container.textContent).toContain("/b");
+
+    const cmdCtrlSwitch = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Cmd ↔ Ctrl 跨系统映射"]'
+    );
+    expect(cmdCtrlSwitch).not.toBeNull();
+    await clickElement(cmdCtrlSwitch!);
+    await flushAsync();
+
+    expect(savedUpdates).toHaveLength(1);
+    expect(savedUpdates[0]).toMatchObject({
+      quic_port: 29000,
+      allowed_roots: ["/a", "/b"],
+      theme: "dark",
+      map_cmd_to_ctrl: false,
+    });
+
+    // A subsequent remote update while already on "偏好设置" refreshes PreferencesView draft too.
+    const secondRemotePrefs: AppPreferences = {
+      ...savedUpdates[0],
+      quic_port: 30123,
+      allowed_roots: ["/a", "/b", "/c"],
+    };
+    await act(async () => {
+      emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
+        ...initialStatus,
+        preferences: secondRemotePrefs,
+      } satisfies HostServiceStatusDto);
+    });
+    await flushAsync();
+    expect(container.textContent).toContain("/c");
+
+    const cmdCtrlSwitchAfter = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Cmd ↔ Ctrl 跨系统映射"]'
+    );
+    expect(cmdCtrlSwitchAfter).not.toBeNull();
+    await clickElement(cmdCtrlSwitchAfter!);
+    await flushAsync();
+
+    expect(savedUpdates).toHaveLength(2);
+    expect(savedUpdates[1]).toMatchObject({
+      quic_port: 30123,
+      allowed_roots: ["/a", "/b", "/c"],
+      theme: "dark",
+      map_cmd_to_ctrl: true,
+    });
+  });
+
+  it("app_discards_stale_bootstrap_approval_when_daemon_state_or_delta_races_in_flight", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const makeDeferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const baseConnectedStatus: HostServiceStatusDto = {
+      daemon_connected: true,
+      daemon_pid: 9001,
+      autostart_installed: true,
+      path_mismatch: false,
+      hostd_binary_found: true,
+      hostd_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      registered_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      service_mechanism: "MacOsLaunchAgent",
+      pending_approvals: [],
+      active_incoming: null,
+      preferences: basePrefs,
+    };
+
+    // --- Case 1: HostApprovalResolved + newer HostDaemonState arrive while bootstrap is in flight ---
+    const deferredStatus1 = makeDeferred<HostServiceStatusDto>();
+    const deferredPrefs1 = makeDeferred<AppPreferences>();
+    let listenersReadyAtStatusCall = false;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_host_service_status":
+          listenersReadyAtStatusCall =
+            (mockListeners.get(CORE_EVENT_TOPIC)?.size ?? 0) > 0 &&
+            (mockListeners.get(HOST_DAEMON_STATE_TOPIC)?.size ?? 0) > 0;
+          return deferredStatus1.promise;
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return deferredPrefs1.promise;
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const firstTree = mount(<App />);
+    await flushAsync();
+    expect(listenersReadyAtStatusCall).toBe(true);
+
+    const newerPrefs: AppPreferences = {
+      ...basePrefs,
+      quic_port: 29555,
+      theme: "dark",
+    };
+
+    await act(async () => {
+      emitMockEvent(CORE_EVENT_TOPIC, {
+        HostApprovalResolved: { request_id: 77 },
+      } satisfies CoreEvent);
+      emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
+        ...baseConnectedStatus,
+        pending_approvals: [],
+        preferences: newerPrefs,
+      } satisfies HostServiceStatusDto);
+    });
+    await flushAsync();
+
+    // Resolve stale bootstrap responses AFTER the live events already arrived.
+    await act(async () => {
+      deferredStatus1.resolve({
+        ...baseConnectedStatus,
+        pending_approvals: [
+          {
+            request_id: 77,
+            device_id: "d".repeat(64),
+            short_code: "STALE-0077",
+            display_name: "Stale Controller 77",
+            os_kind: "Windows",
+            remote_ip: "192.168.1.77",
+            expires_in_secs: 50,
+            is_trusted_peer: false,
+            has_active_session: false,
+          },
+        ],
+      });
+      deferredPrefs1.resolve({ ...basePrefs, quic_port: 27890, theme: "light" });
+    });
+    await flushAsync();
+
+    // Stale ApprovalSheet must NOT reopen, and late bootstrap getPreferences must NOT clobber newer prefs.
+    expect(
+      firstTree.container.querySelector('[role="dialog"][aria-label="远程控制授权请求"]')
+    ).toBeNull();
+    expect(firstTree.container.textContent).not.toContain("Stale Controller 77");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    firstTree.unmount();
+
+    // --- Case 2: Delta-only race (HostApprovalResolved WITHOUT HostDaemonState) while bootstrap is in flight ---
+    mockInvoke.mockReset();
+    mockListeners.clear();
+    const deferredStatus2 = makeDeferred<HostServiceStatusDto>();
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_host_service_status":
+          return deferredStatus2.promise;
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return basePrefs;
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const secondTree = mount(<App />);
+    await flushAsync();
+    expect(mockListeners.get(CORE_EVENT_TOPIC)?.size).toBe(1);
+    expect(mockListeners.get(HOST_DAEMON_STATE_TOPIC)?.size).toBe(1);
+
+    await act(async () => {
+      emitMockEvent(CORE_EVENT_TOPIC, {
+        HostApprovalResolved: { request_id: 88 },
+      } satisfies CoreEvent);
+    });
+
+    await act(async () => {
+      deferredStatus2.resolve({
+        ...baseConnectedStatus,
+        pending_approvals: [
+          {
+            request_id: 88,
+            device_id: "e".repeat(64),
+            short_code: "STALE-0088",
+            display_name: "Stale Controller 88",
+            os_kind: "Linux",
+            remote_ip: "192.168.1.88",
+            expires_in_secs: 45,
+            is_trusted_peer: false,
+            has_active_session: false,
+          },
+        ],
+      });
+    });
+    await flushAsync();
+
+    expect(
+      secondTree.container.querySelector('[role="dialog"][aria-label="远程控制授权请求"]')
+    ).toBeNull();
+    expect(secondTree.container.textContent).not.toContain("Stale Controller 88");
   });
 });

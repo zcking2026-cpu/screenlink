@@ -431,11 +431,7 @@ impl HostDaemonRuntime {
         let host_guard = self.host.lock().await;
         let (active_incoming, pending_approvals, trusted_peers) =
             if let Some(host) = host_guard.as_ref() {
-                (
-                    host.active_incoming_session().await,
-                    host.pending_approval_requests().await,
-                    host.list_trusted_peers().await,
-                )
+                host.snapshot_state().await
             } else {
                 (None, Vec::new(), self.load_trusted_peers_from_disk())
             };

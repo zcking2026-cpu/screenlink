@@ -652,6 +652,7 @@ export function PreferencesView({
               <button
                 type="button"
                 role="switch"
+                aria-label="Cmd ↔ Ctrl 跨系统映射"
                 aria-checked={draft.map_cmd_to_ctrl}
                 data-checked={draft.map_cmd_to_ctrl}
                 disabled={saving}

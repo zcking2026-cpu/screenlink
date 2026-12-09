@@ -12,9 +12,9 @@ use sl_core::{
     HostApprovalDecision, HostApprovalRequest, HostDaemonSnapshot, HostIdentityPrompt,
     LocalDeviceInfo, TrustedPeerInfo,
 };
-use sl_host_ipc::client::{HostClientNotification, HostIpcClient};
-use sl_host_ipc::paths::ipc_metadata_path;
-use sl_host_ipc::protocol::{HostIpcEvent, IpcRequest, IpcResponsePayload};
+use sl_host_ipc::client::{HostClientNotification, HostIpcClient, HostIpcConnection};
+use sl_host_ipc::paths::{acquire_hostd_lock, ipc_metadata_path};
+use sl_host_ipc::protocol::{HostIpcEvent, IpcClientKind, IpcRequest, IpcResponsePayload};
 use sl_host_ipc::service::{ServiceManager, ServiceMechanism, ServiceStatus};
 use sl_host_ipc::HostIpcError;
 use sl_identity::TrustedPeerStore;
@@ -28,6 +28,8 @@ use tracing::warn;
 use crate::ws_bridge::WsBridgeServer;
 
 pub const HOST_DAEMON_OFFLINE_ERR: &str = "后台监听服务未运行";
+pub const HOST_DAEMON_STARTING_ERR: &str = "后台监听服务正在启动或重连，请稍后重试";
+const ONE_SHOT_IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub fn map_host_ipc_err(err: HostIpcError) -> String {
     match err {
@@ -61,6 +63,7 @@ pub struct HostServiceStatusDto {
     pub service_mechanism: ServiceMechanism,
     pub pending_approvals: Vec<HostApprovalRequest>,
     pub active_incoming: Option<ActiveIncomingSessionInfo>,
+    pub preferences: Option<AppPreferences>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,38 +287,86 @@ impl AppState {
         self.controller.get_preferences()
     }
 
+    async fn connect_oneshot_ipc(&self) -> Result<HostIpcConnection, String> {
+        self.host_client.trigger_reconnect();
+        match tokio::time::timeout(
+            ONE_SHOT_IPC_CONNECT_TIMEOUT,
+            HostIpcConnection::connect(&self.config_dir, IpcClientKind::Cli, false),
+        )
+        .await
+        {
+            Ok(Ok((conn, _snap, _pid, _ver))) => Ok(conn),
+            Ok(Err(_)) | Err(_) => Err(HOST_DAEMON_STARTING_ERR.to_string()),
+        }
+    }
+
+    fn apply_online_preferences_update(&self, prefs: AppPreferences) -> Result<(), String> {
+        {
+            let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut snap) = cache.snapshot {
+                snap.preferences = prefs.clone();
+                snap.local_info.display_name = prefs.display_name.clone();
+            }
+        }
+        // Daemon is the single writer to `preferences.json` while online.
+        self.controller
+            .update_local_preferences(prefs, false)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), String> {
         if self.host_client.is_connected() {
-            let resp = self
+            match self
                 .host_client
                 .request(IpcRequest::UpdatePreferences {
                     prefs: prefs.clone(),
                 })
                 .await
-                .map_err(map_host_ipc_err)?;
-            match resp {
-                IpcResponsePayload::Ack => {
-                    {
-                        let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(ref mut snap) = cache.snapshot {
-                            snap.preferences = prefs.clone();
-                            snap.local_info.display_name = prefs.display_name.clone();
-                        }
-                    }
-                    // Daemon is the single writer to `preferences.json` while online.
-                    self.controller
-                        .update_local_preferences(prefs, false)
-                        .map_err(|e| e.to_string())?;
-                    Ok(())
+            {
+                Ok(IpcResponsePayload::Ack) => {
+                    return self.apply_online_preferences_update(prefs);
                 }
-                _ => Err("unexpected IPC response for UpdatePreferences".to_string()),
+                Ok(_) => {
+                    return Err("unexpected IPC response for UpdatePreferences".to_string());
+                }
+                Err(HostIpcError::NotRunning | HostIpcError::Disconnected) => {
+                    // Persistent client dropped concurrently; fall through to lock-guarded /
+                    // one-shot IPC fallback below so we never silently race a live daemon.
+                }
+                Err(err) => return Err(map_host_ipc_err(err)),
             }
-        } else {
-            // Persist cleanly to `preferences.json` while `hostd` is stopped.
-            self.controller
-                .update_local_preferences(prefs, true)
-                .map_err(|e| e.to_string())?;
-            Ok(())
+        }
+
+        match acquire_hostd_lock(&self.config_dir) {
+            Ok(_lock) => {
+                // Hold `hostd.lock` across the direct disk write so `hostd` cannot start and
+                // load stale preferences concurrently.
+                self.controller
+                    .update_local_preferences(prefs, true)
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            Err(HostIpcError::AlreadyRunning) => {
+                let conn = self.connect_oneshot_ipc().await?;
+                let res = conn
+                    .request(IpcRequest::UpdatePreferences {
+                        prefs: prefs.clone(),
+                    })
+                    .await;
+                conn.close();
+                match res {
+                    Ok(IpcResponsePayload::Ack) => self.apply_online_preferences_update(prefs),
+                    Ok(_) => Err("unexpected IPC response for UpdatePreferences".to_string()),
+                    Err(
+                        HostIpcError::NotRunning
+                        | HostIpcError::Disconnected
+                        | HostIpcError::Timeout,
+                    ) => Err(HOST_DAEMON_STARTING_ERR.to_string()),
+                    Err(err) => Err(map_host_ipc_err(err)),
+                }
+            }
+            Err(err) => Err(err.to_string()),
         }
     }
 
@@ -370,8 +421,7 @@ impl AppState {
             .collect())
     }
 
-    /// Revoke a trusted peer directly in `trusted_peers.json` when `hostd` is offline.
-    pub fn revoke_trusted_peer_offline(
+    fn revoke_trusted_peer_on_disk_locked(
         &self,
         device_id: &DeviceId,
     ) -> Result<(bool, Option<Vec<TrustedPeerInfo>>), String> {
@@ -392,6 +442,30 @@ impl AppState {
         Ok((removed, updated))
     }
 
+    fn apply_online_trusted_peer_revoke(&self, device_id: &DeviceId, removed: bool) {
+        if removed {
+            let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut snap) = cache.snapshot {
+                snap.trusted_peers.retain(|p| p.device_id != *device_id);
+            }
+        }
+    }
+
+    /// Revoke a trusted peer directly in `trusted_peers.json` when `hostd` is offline.
+    pub fn revoke_trusted_peer_offline(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<(bool, Option<Vec<TrustedPeerInfo>>), String> {
+        let _lock = match acquire_hostd_lock(&self.config_dir) {
+            Ok(lock) => lock,
+            Err(HostIpcError::AlreadyRunning) => {
+                return Err(HOST_DAEMON_STARTING_ERR.to_string());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        self.revoke_trusted_peer_on_disk_locked(device_id)
+    }
+
     /// Revoke a trusted peer either through live `hostd` IPC or directly on disk when offline.
     /// Returns `(removed, offline_updated_list)` where `Some(list)` indicates the caller should
     /// emit `CoreEvent::TrustedPeersChanged(list)` (online revokes receive it from `hostd`).
@@ -400,27 +474,53 @@ impl AppState {
         device_id: DeviceId,
     ) -> Result<(bool, Option<Vec<TrustedPeerInfo>>), String> {
         if self.host_client.is_connected() {
-            let resp = self
+            match self
                 .host_client
                 .request(IpcRequest::RevokeTrustedPeer {
                     device_id: device_id.clone(),
                 })
                 .await
-                .map_err(map_host_ipc_err)?;
-            match resp {
-                IpcResponsePayload::Revoked(removed) => {
-                    if removed {
-                        let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(ref mut snap) = cache.snapshot {
-                            snap.trusted_peers.retain(|p| p.device_id != device_id);
-                        }
-                    }
-                    Ok((removed, None))
+            {
+                Ok(IpcResponsePayload::Revoked(removed)) => {
+                    self.apply_online_trusted_peer_revoke(&device_id, removed);
+                    return Ok((removed, None));
                 }
-                _ => Err("unexpected IPC response for RevokeTrustedPeer".to_string()),
+                Ok(_) => {
+                    return Err("unexpected IPC response for RevokeTrustedPeer".to_string());
+                }
+                Err(HostIpcError::NotRunning | HostIpcError::Disconnected) => {
+                    // Persistent client dropped concurrently; fall through to lock-guarded /
+                    // one-shot IPC fallback below so we never silently race a live daemon.
+                }
+                Err(err) => return Err(map_host_ipc_err(err)),
             }
-        } else {
-            self.revoke_trusted_peer_offline(&device_id)
+        }
+
+        match acquire_hostd_lock(&self.config_dir) {
+            Ok(_lock) => self.revoke_trusted_peer_on_disk_locked(&device_id),
+            Err(HostIpcError::AlreadyRunning) => {
+                let conn = self.connect_oneshot_ipc().await?;
+                let res = conn
+                    .request(IpcRequest::RevokeTrustedPeer {
+                        device_id: device_id.clone(),
+                    })
+                    .await;
+                conn.close();
+                match res {
+                    Ok(IpcResponsePayload::Revoked(removed)) => {
+                        self.apply_online_trusted_peer_revoke(&device_id, removed);
+                        Ok((removed, None))
+                    }
+                    Ok(_) => Err("unexpected IPC response for RevokeTrustedPeer".to_string()),
+                    Err(
+                        HostIpcError::NotRunning
+                        | HostIpcError::Disconnected
+                        | HostIpcError::Timeout,
+                    ) => Err(HOST_DAEMON_STARTING_ERR.to_string()),
+                    Err(err) => Err(map_host_ipc_err(err)),
+                }
+            }
+            Err(err) => Err(err.to_string()),
         }
     }
 
@@ -624,15 +724,20 @@ impl AppState {
         let hostd_binary_path = expected_binary_path.map(|p| p.to_string_lossy().into_owned());
         let registered_binary_path =
             registered_binary_path.map(|p| p.to_string_lossy().into_owned());
-        let (daemon_pid, pending_approvals, active_incoming) = if cache.daemon_connected {
-            let (approvals, incoming) = match cache.snapshot {
-                Some(ref snap) => (snap.pending_approvals.clone(), snap.active_incoming.clone()),
-                None => (Vec::new(), None),
+        let (daemon_pid, pending_approvals, active_incoming, preferences) =
+            if cache.daemon_connected {
+                let (approvals, incoming, preferences) = match cache.snapshot {
+                    Some(ref snap) => (
+                        snap.pending_approvals.clone(),
+                        snap.active_incoming.clone(),
+                        Some(snap.preferences.clone()),
+                    ),
+                    None => (Vec::new(), None, None),
+                };
+                (cache.daemon_pid, approvals, incoming, preferences)
+            } else {
+                (None, Vec::new(), None, None)
             };
-            (cache.daemon_pid, approvals, incoming)
-        } else {
-            (None, Vec::new(), None)
-        };
 
         HostServiceStatusDto {
             daemon_connected: cache.daemon_connected,
@@ -645,6 +750,7 @@ impl AppState {
             service_mechanism,
             pending_approvals,
             active_incoming,
+            preferences,
         }
     }
 
@@ -1216,8 +1322,8 @@ mod tests {
         ActiveIncomingSessionInfo, AppPreferences, ControllerRuntime, CoreEvent,
         HostApprovalRequest, HostDaemonRuntime, HostRuntimeHooks, SystemClock,
     };
-    use sl_host_ipc::client::{HostClientNotification, HostIpcClient, HostIpcConnection};
-    use sl_host_ipc::protocol::{HostIpcEvent, IpcClientKind};
+    use sl_host_ipc::client::{HostClientNotification, HostIpcClient};
+    use sl_host_ipc::protocol::HostIpcEvent;
     use sl_host_ipc::server::HostIpcServer;
     use sl_host_ipc::service::ServiceManager;
     use sl_identity::{TrustedPeerRecord, TrustedPeerStore};
@@ -1400,6 +1506,7 @@ mod tests {
             service_mechanism: ServiceMechanism::WindowsRegistryRun,
             pending_approvals: Vec::new(),
             active_incoming: None,
+            preferences: Some(AppPreferences::default()),
         };
         let val = serde_json::to_value(&dto).expect("serialize HostServiceStatusDto");
         let obj = val.as_object().expect("JSON object");
@@ -1414,10 +1521,11 @@ mod tests {
             "service_mechanism",
             "pending_approvals",
             "active_incoming",
+            "preferences",
         ] {
             assert!(obj.contains_key(key), "missing expected JSON key: {key}");
         }
-        assert_eq!(obj.len(), 10);
+        assert_eq!(obj.len(), 11);
         let roundtrip: HostServiceStatusDto =
             serde_json::from_value(val).expect("deserialize HostServiceStatusDto");
         assert_eq!(roundtrip, dto);
@@ -1669,6 +1777,7 @@ mod tests {
         });
         assert!(!seeded.daemon_connected);
         assert_eq!(seeded.daemon_pid, None);
+        assert!(seeded.preferences.is_none());
         assert!(seeded.autostart_installed);
         assert!(seeded.hostd_binary_found);
         assert_eq!(seeded.service_mechanism, ServiceMechanism::MacOsLaunchAgent);
@@ -1678,7 +1787,7 @@ mod tests {
         let snap = HostDaemonSnapshot {
             local_info: local_device,
             permissions: granted_permissions(),
-            preferences: prefs,
+            preferences: prefs.clone(),
             port_fallback: None,
             last_elevation_notice: None,
             active_incoming: None,
@@ -1693,6 +1802,7 @@ mod tests {
         let connected_dto = state.build_cached_host_service_status();
         assert!(connected_dto.daemon_connected);
         assert_eq!(connected_dto.daemon_pid, Some(4242));
+        assert_eq!(connected_dto.preferences.as_ref(), Some(&prefs));
         assert!(connected_dto.autostart_installed);
         assert!(connected_dto.hostd_binary_found);
         assert!(connected_dto.pending_approvals.is_empty());
@@ -1748,6 +1858,7 @@ mod tests {
         let disconnected_dto = state.build_cached_host_service_status();
         assert!(!disconnected_dto.daemon_connected);
         assert_eq!(disconnected_dto.daemon_pid, None);
+        assert!(disconnected_dto.preferences.is_none());
         assert!(disconnected_dto.pending_approvals.is_empty());
         assert!(disconnected_dto.active_incoming.is_none());
         assert!(disconnected_dto.autostart_installed);
@@ -1816,5 +1927,194 @@ mod tests {
         assert!(!state.controller.is_passive_discovery_enabled());
 
         state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_refuses_disk_writes_while_hostd_lock_held_without_ipc() {
+        let dir = tempdir().expect("create tempdir");
+        let peer_id = DeviceId::from_bytes([0x55; 32]);
+        {
+            let mut store = TrustedPeerStore::load(dir.path().join("trusted_peers.json"))
+                .expect("load trusted store");
+            store
+                .trust(TrustedPeerRecord {
+                    device_id: peer_id.clone(),
+                    display_name: "Locked Peer".to_string(),
+                    os_kind: OsKind::Windows,
+                    trusted_at_unix: 1_700_000_000,
+                    last_connected_at_unix: 1_700_000_100,
+                    last_ip: "192.168.1.44".to_string(),
+                })
+                .expect("seed trusted peer");
+        }
+
+        let mut initial_prefs = AppPreferences::for_test(dir.path());
+        initial_prefs.display_name = "Before-Lock".to_string();
+        initial_prefs.quic_port = 27890;
+        initial_prefs
+            .save(&dir.path().join("preferences.json"))
+            .expect("seed preferences.json");
+
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), initial_prefs.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+        assert!(!state.is_daemon_connected());
+        assert!(!state.host_client.is_connected());
+
+        // Simulate `screenlink-hostd` holding `hostd.lock` mid-startup before publishing IPC.
+        let hostd_lock = acquire_hostd_lock(dir.path()).expect("acquire hostd.lock");
+
+        let revoke_err = state
+            .revoke_trusted_peer(peer_id.clone())
+            .await
+            .expect_err("revoke_trusted_peer must fail while hostd.lock is held without IPC");
+        assert_eq!(revoke_err, HOST_DAEMON_STARTING_ERR);
+
+        let mut attempted_prefs = initial_prefs.clone();
+        attempted_prefs.display_name = "Should-Not-Write".to_string();
+        attempted_prefs.quic_port = 29999;
+        let prefs_err = state
+            .update_preferences(attempted_prefs.clone())
+            .await
+            .expect_err("update_preferences must fail while hostd.lock is held without IPC");
+        assert_eq!(prefs_err, HOST_DAEMON_STARTING_ERR);
+
+        // Verify neither file nor in-memory controller preferences were modified.
+        let persisted_store = TrustedPeerStore::load(dir.path().join("trusted_peers.json"))
+            .expect("reload trusted_peers.json");
+        assert_eq!(persisted_store.list().len(), 1);
+        assert_eq!(persisted_store.list()[0].device_id, peer_id);
+
+        let persisted_prefs = AppPreferences::load_or_default(&dir.path().join("preferences.json"))
+            .expect("reload preferences.json");
+        assert_eq!(persisted_prefs.display_name, "Before-Lock");
+        assert_eq!(persisted_prefs.quic_port, 27890);
+        assert_eq!(state.controller.get_preferences().display_name, "Before-Lock");
+
+        // Once hostd truly exits and releases `hostd.lock`, offline mutations succeed cleanly.
+        drop(hostd_lock);
+
+        let (removed, updated_list) = state
+            .revoke_trusted_peer(peer_id)
+            .await
+            .expect("offline revoke succeeds once hostd.lock is released");
+        assert!(removed);
+        assert_eq!(updated_list.expect("offline updated list").len(), 0);
+
+        state
+            .update_preferences(attempted_prefs)
+            .await
+            .expect("offline update_preferences succeeds once hostd.lock is released");
+        let persisted_after = AppPreferences::load_or_default(&dir.path().join("preferences.json"))
+            .expect("reload preferences.json after unlock");
+        assert_eq!(persisted_after.display_name, "Should-Not-Write");
+        assert_eq!(persisted_after.quic_port, 29999);
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_routes_mutations_via_oneshot_ipc_while_persistent_client_disconnected() {
+        let dir = tempdir().expect("create tempdir");
+        let peer_id = DeviceId::from_bytes([0x77; 32]);
+        {
+            let mut store = TrustedPeerStore::load(dir.path().join("trusted_peers.json"))
+                .expect("load trusted store");
+            store
+                .trust(TrustedPeerRecord {
+                    device_id: peer_id.clone(),
+                    display_name: "OneShot Peer".to_string(),
+                    os_kind: OsKind::MacOS,
+                    trusted_at_unix: 1_700_000_000,
+                    last_connected_at_unix: 1_700_000_200,
+                    last_ip: "192.168.1.77".to_string(),
+                })
+                .expect("seed trusted peer");
+        }
+
+        let initial_prefs = AppPreferences::for_test(dir.path());
+        initial_prefs
+            .save(&dir.path().join("preferences.json"))
+            .expect("seed preferences.json");
+
+        // Start two AppState instances BEFORE `hostd` exists so both persistent `HostIpcClient`s
+        // fail their initial connect attempt and sleep on the 2 s reconnect backoff.
+        let make_disconnected_state = || async {
+            let (controller, _ctrl_ev_rx) =
+                ControllerRuntime::start(dir.path().to_path_buf(), initial_prefs.clone())
+                    .await
+                    .expect("start ControllerRuntime");
+            let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+            let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+            let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+            AppState::new(
+                dir.path().to_path_buf(),
+                Arc::new(controller),
+                Arc::new(host_client),
+                Arc::new(service_manager),
+                Arc::new(ws_bridge),
+            )
+        };
+
+        let state_prefs = make_disconnected_state().await;
+        let state_revoke = make_disconnected_state().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!state_prefs.host_client.is_connected());
+        assert!(!state_revoke.host_client.is_connected());
+
+        // Now start the live daemon holding `hostd.lock` + listening on `HostIpcServer`.
+        let _hostd_lock = acquire_hostd_lock(dir.path()).expect("acquire hostd.lock");
+        let (host_runtime, ipc_server) = start_mock_host_daemon(dir.path()).await;
+        assert_eq!(host_runtime.snapshot().await.trusted_peers.len(), 1);
+        assert!(!state_prefs.host_client.is_connected());
+        assert!(!state_revoke.host_client.is_connected());
+
+        // 1) `update_preferences` routes via one-shot IPC and updates live `host_runtime` + local controller.
+        let mut updated_prefs = initial_prefs.clone();
+        updated_prefs.display_name = "Via-OneShot-IPC".to_string();
+        updated_prefs.quic_port = 29123;
+        state_prefs
+            .update_preferences(updated_prefs)
+            .await
+            .expect("update_preferences via one-shot IPC");
+        assert_eq!(
+            host_runtime.get_preferences().display_name,
+            "Via-OneShot-IPC"
+        );
+        assert_eq!(host_runtime.get_preferences().quic_port, 29123);
+        assert_eq!(
+            state_prefs.controller.get_preferences().display_name,
+            "Via-OneShot-IPC"
+        );
+
+        // 2) `revoke_trusted_peer` routes via one-shot IPC and mutates live `host_runtime` trust store.
+        assert!(!state_revoke.host_client.is_connected());
+        let (removed, offline_updated) = state_revoke
+            .revoke_trusted_peer(peer_id)
+            .await
+            .expect("revoke_trusted_peer via one-shot IPC");
+        assert!(removed);
+        assert!(offline_updated.is_none());
+        assert!(
+            host_runtime.snapshot().await.trusted_peers.is_empty(),
+            "live daemon in-memory trust store must be updated via one-shot IPC"
+        );
+
+        state_prefs.shutdown().await;
+        state_revoke.shutdown().await;
+        ipc_server.shutdown().await;
+        host_runtime.shutdown().await;
     }
 }

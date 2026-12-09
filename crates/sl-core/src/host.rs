@@ -295,6 +295,25 @@ impl HostService {
         reply_rx.await.unwrap_or(None)
     }
 
+    pub async fn snapshot_state(
+        &self,
+    ) -> (
+        Option<ActiveIncomingSessionInfo>,
+        Vec<HostApprovalRequest>,
+        Vec<TrustedPeerInfo>,
+    ) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .admission_tx
+            .send(AdmissionCmd::GetSnapshotState { reply_tx })
+            .await
+            .is_err()
+        {
+            return (None, Vec::new(), Vec::new());
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
     pub async fn revoke_trusted_peer(&self, device_id: DeviceId) -> Result<bool, CoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.admission_tx
@@ -820,6 +839,13 @@ enum AdmissionCmd {
     GetActiveSession {
         reply_tx: oneshot::Sender<Option<ActiveIncomingSessionInfo>>,
     },
+    GetSnapshotState {
+        reply_tx: oneshot::Sender<(
+            Option<ActiveIncomingSessionInfo>,
+            Vec<HostApprovalRequest>,
+            Vec<TrustedPeerInfo>,
+        )>,
+    },
     SetAccepting {
         accepting: bool,
         reply_tx: oneshot::Sender<()>,
@@ -993,47 +1019,20 @@ impl AdmissionActor {
                 let _ = reply_tx.send(res);
             }
             AdmissionCmd::ListTrustedPeers { reply_tx } => {
-                let list = self
-                    .trusted_store
-                    .list()
-                    .into_iter()
-                    .map(TrustedPeerInfo::from)
-                    .collect();
-                let _ = reply_tx.send(list);
+                let _ = reply_tx.send(self.trusted_peers_snapshot());
             }
             AdmissionCmd::GetPendingApprovals { reply_tx } => {
-                let now_ms = self.clock.now_millis();
-                let has_active_session = self.active_session.is_some();
-                let mut list: Vec<HostApprovalRequest> = self
-                    .pending_requests
-                    .iter()
-                    .map(|(&request_id, entry)| {
-                        let expires_in_secs = entry
-                            .expires_at_ms
-                            .saturating_sub(now_ms)
-                            .div_ceil(1000);
-                        HostApprovalRequest {
-                            request_id,
-                            device_id: entry.device_id.clone(),
-                            short_code: entry.device_id.short_code(),
-                            display_name: entry.hello.display_name.clone(),
-                            os_kind: entry.hello.os_kind,
-                            remote_ip: entry.conn.remote_addr().ip().to_string(),
-                            expires_in_secs,
-                            is_trusted_peer: entry.is_trusted_peer,
-                            has_active_session,
-                        }
-                    })
-                    .collect();
-                list.sort_by_key(|req| req.request_id);
-                let _ = reply_tx.send(list);
+                let _ = reply_tx.send(self.pending_approvals_snapshot());
             }
             AdmissionCmd::GetActiveSession { reply_tx } => {
-                let info = self
-                    .active_session
-                    .as_ref()
-                    .map(RunningHostSession::active_info);
-                let _ = reply_tx.send(info);
+                let _ = reply_tx.send(self.active_session_snapshot());
+            }
+            AdmissionCmd::GetSnapshotState { reply_tx } => {
+                let _ = reply_tx.send((
+                    self.active_session_snapshot(),
+                    self.pending_approvals_snapshot(),
+                    self.trusted_peers_snapshot(),
+                ));
             }
             AdmissionCmd::SetAccepting {
                 accepting,
@@ -1083,6 +1082,48 @@ impl AdmissionActor {
                 }
             }
         }
+    }
+
+    fn trusted_peers_snapshot(&self) -> Vec<TrustedPeerInfo> {
+        self.trusted_store
+            .list()
+            .into_iter()
+            .map(TrustedPeerInfo::from)
+            .collect()
+    }
+
+    fn pending_approvals_snapshot(&self) -> Vec<HostApprovalRequest> {
+        let now_ms = self.clock.now_millis();
+        let has_active_session = self.active_session.is_some();
+        let mut list: Vec<HostApprovalRequest> = self
+            .pending_requests
+            .iter()
+            .map(|(&request_id, entry)| {
+                let expires_in_secs = entry
+                    .expires_at_ms
+                    .saturating_sub(now_ms)
+                    .div_ceil(1000);
+                HostApprovalRequest {
+                    request_id,
+                    device_id: entry.device_id.clone(),
+                    short_code: entry.device_id.short_code(),
+                    display_name: entry.hello.display_name.clone(),
+                    os_kind: entry.hello.os_kind,
+                    remote_ip: entry.conn.remote_addr().ip().to_string(),
+                    expires_in_secs,
+                    is_trusted_peer: entry.is_trusted_peer,
+                    has_active_session,
+                }
+            })
+            .collect();
+        list.sort_by_key(|req| req.request_id);
+        list
+    }
+
+    fn active_session_snapshot(&self) -> Option<ActiveIncomingSessionInfo> {
+        self.active_session
+            .as_ref()
+            .map(RunningHostSession::active_info)
     }
 
     async fn on_incoming_auth_hello(

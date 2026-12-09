@@ -13,7 +13,7 @@ pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.screenlink.hostd";
 pub const WINDOWS_RUN_VALUE_NAME: &str = "ScreenLinkHost";
 pub const LINUX_SYSTEMD_UNIT_NAME: &str = "screenlink-hostd.service";
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LINUX_XDG_DESKTOP_NAME: &str = "screenlink-hostd.desktop";
 #[cfg(windows)]
 const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1671,20 +1671,282 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod platform {
-    use std::ffi::OsString;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux_orchestration {
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
 
+    use tracing::warn;
+
+    use super::{
+        parse_linux_systemd_config_dir, parse_linux_systemd_exec_start,
+        parse_linux_xdg_exec_binary_path, paths_equal, render_linux_systemd_unit,
+        render_linux_xdg_autostart_desktop, ServiceMechanism,
+    };
+    use crate::HostIpcError;
+
+    pub(super) trait LinuxSystemdProbe {
+        async fn is_systemd_user_available(&self) -> bool;
+        async fn is_systemd_unit_enabled(&self) -> bool;
+    }
+
+    pub(super) trait LinuxServiceOps: LinuxSystemdProbe {
+        fn write_text_file(&self, path: &Path, content: &str) -> Result<(), HostIpcError>;
+        async fn systemd_daemon_reload(&self) -> Result<(), HostIpcError>;
+        async fn systemd_daemon_reload_best_effort(&self);
+        async fn systemd_enable_now(&self) -> Result<(), HostIpcError>;
+        async fn systemd_disable_now_best_effort(&self);
+        async fn systemd_start_unit(&self) -> Result<(), HostIpcError>;
+        async fn systemd_stop_unit_best_effort(&self);
+        async fn is_daemon_running(&self) -> bool;
+        fn is_hostd_lock_released(&self) -> bool;
+        async fn wait_for_start_precondition(&self) -> Result<bool, HostIpcError>;
+        async fn wait_for_daemon_ready(&self) -> Result<(), HostIpcError>;
+        async fn wait_for_daemon_stopped(&self) -> Result<(), HostIpcError>;
+        async fn stop_daemon_via_ipc(&self) -> Result<(), HostIpcError>;
+        fn spawn_detached(
+            &self,
+            bin: &Path,
+            custom_config_dir: Option<&Path>,
+        ) -> Result<(), HostIpcError>;
+        fn spawn_detached_expected(
+            &self,
+            custom_config_dir: Option<&Path>,
+        ) -> Result<(), HostIpcError>;
+    }
+
+    pub(super) fn systemd_unit_targets_config_dir(
+        unit_path: Option<&Path>,
+        target_config_dir: &Path,
+    ) -> bool {
+        unit_path
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .as_deref()
+            .and_then(parse_linux_systemd_config_dir)
+            .is_some_and(|dir| paths_equal(&dir, target_config_dir))
+    }
+
+    pub(super) async fn inspect_autostart<P: LinuxSystemdProbe>(
+        probe: &P,
+        unit_path: Option<&Path>,
+        desktop_path: Option<&Path>,
+    ) -> (ServiceMechanism, bool, Option<PathBuf>) {
+        let systemd_available = probe.is_systemd_user_available().await;
+        if systemd_available {
+            if let Some(path) = unit_path {
+                if path.is_file() && probe.is_systemd_unit_enabled().await {
+                    let registered = std::fs::read_to_string(path)
+                        .ok()
+                        .as_deref()
+                        .and_then(parse_linux_systemd_exec_start);
+                    return (ServiceMechanism::LinuxSystemdUser, true, registered);
+                }
+            }
+        }
+
+        if let Some(path) = desktop_path {
+            if path.is_file() {
+                let registered = std::fs::read_to_string(path)
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_linux_xdg_exec_binary_path);
+                return (ServiceMechanism::LinuxXdgAutostart, true, registered);
+            }
+        }
+
+        let mechanism = if systemd_available {
+            ServiceMechanism::LinuxSystemdUser
+        } else {
+            ServiceMechanism::LinuxXdgAutostart
+        };
+        (mechanism, false, None)
+    }
+
+    async fn stop_systemd_managed_daemon<O: LinuxServiceOps>(ops: &O) -> Result<(), HostIpcError> {
+        ops.systemd_stop_unit_best_effort().await;
+        if ops.is_daemon_running().await {
+            ops.stop_daemon_via_ipc().await
+        } else {
+            ops.wait_for_daemon_stopped().await
+        }
+    }
+
+    async fn try_install_systemd<O: LinuxServiceOps>(
+        ops: &O,
+        bin: &Path,
+        custom_config_dir: Option<&Path>,
+        unit_path: &Path,
+    ) -> Result<(), HostIpcError> {
+        let unit_text = render_linux_systemd_unit(bin, custom_config_dir);
+        ops.write_text_file(unit_path, &unit_text)?;
+        ops.systemd_daemon_reload().await?;
+
+        if ops.is_daemon_running().await || !ops.is_hostd_lock_released() {
+            stop_systemd_managed_daemon(ops).await?;
+        }
+
+        ops.systemd_enable_now().await?;
+        ops.wait_for_daemon_ready().await?;
+        Ok(())
+    }
+
+    async fn rollback_systemd_registration<O: LinuxServiceOps>(ops: &O, unit_path: &Path) {
+        ops.systemd_disable_now_best_effort().await;
+        match std::fs::remove_file(unit_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                warn!(
+                    %err,
+                    path = %unit_path.display(),
+                    "failed to remove partial systemd unit file during rollback"
+                );
+            }
+        }
+        ops.systemd_daemon_reload_best_effort().await;
+    }
+
+    async fn install_xdg_autostart<O: LinuxServiceOps>(
+        ops: &O,
+        bin: &Path,
+        custom_config_dir: Option<&Path>,
+        desktop_path: &Path,
+    ) -> Result<(), HostIpcError> {
+        let desktop_text = render_linux_xdg_autostart_desktop(bin, custom_config_dir);
+        ops.write_text_file(desktop_path, &desktop_text)?;
+        if ops.is_daemon_running().await || !ops.is_hostd_lock_released() {
+            ops.stop_daemon_via_ipc().await?;
+        }
+        ops.spawn_detached(bin, custom_config_dir)?;
+        ops.wait_for_daemon_ready().await?;
+        Ok(())
+    }
+
+    pub(super) async fn install<O: LinuxServiceOps>(
+        ops: &O,
+        bin: &Path,
+        custom_config_dir: Option<&Path>,
+        unit_path: &Path,
+        desktop_path: &Path,
+    ) -> Result<ServiceMechanism, HostIpcError> {
+        if ops.is_systemd_user_available().await {
+            match try_install_systemd(ops, bin, custom_config_dir, unit_path).await {
+                Ok(()) => {
+                    match std::fs::remove_file(desktop_path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => {
+                            warn!(
+                                %err,
+                                path = %desktop_path.display(),
+                                "failed to remove stale XDG autostart entry after systemd install"
+                            );
+                        }
+                    }
+                    return Ok(ServiceMechanism::LinuxSystemdUser);
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        unit_path = %unit_path.display(),
+                        "systemd --user service installation failed; rolling back and falling back to XDG Autostart"
+                    );
+                    rollback_systemd_registration(ops, unit_path).await;
+                }
+            }
+        }
+
+        install_xdg_autostart(ops, bin, custom_config_dir, desktop_path).await?;
+        Ok(ServiceMechanism::LinuxXdgAutostart)
+    }
+
+    pub(super) async fn uninstall<O: LinuxServiceOps>(
+        ops: &O,
+        unit_path: Option<&Path>,
+        desktop_path: Option<&Path>,
+    ) -> Result<(), HostIpcError> {
+        let systemd_available = ops.is_systemd_user_available().await;
+        if systemd_available {
+            ops.systemd_disable_now_best_effort().await;
+        }
+
+        if let Some(path) = unit_path {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        if systemd_available {
+            ops.systemd_daemon_reload_best_effort().await;
+        }
+
+        if let Some(path) = desktop_path {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        ops.stop_daemon_via_ipc().await?;
+        Ok(())
+    }
+
+    pub(super) async fn start<O: LinuxServiceOps>(
+        ops: &O,
+        unit_path: Option<&Path>,
+        config_dir: &Path,
+        custom_config_dir: Option<&Path>,
+    ) -> Result<(), HostIpcError> {
+        if ops.wait_for_start_precondition().await? {
+            return Ok(());
+        }
+
+        let use_systemd = ops.is_systemd_user_available().await
+            && systemd_unit_targets_config_dir(unit_path, config_dir);
+
+        if use_systemd {
+            ops.systemd_start_unit().await?;
+        } else {
+            ops.spawn_detached_expected(custom_config_dir)?;
+        }
+
+        ops.wait_for_daemon_ready().await?;
+        Ok(())
+    }
+
+    pub(super) async fn stop<O: LinuxServiceOps>(
+        ops: &O,
+        unit_path: Option<&Path>,
+        config_dir: &Path,
+    ) -> Result<(), HostIpcError> {
+        let use_systemd = ops.is_systemd_user_available().await
+            && systemd_unit_targets_config_dir(unit_path, config_dir);
+
+        if use_systemd {
+            stop_systemd_managed_daemon(ops).await?;
+        } else {
+            ops.stop_daemon_via_ipc().await?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use super::linux_orchestration::{self, LinuxServiceOps, LinuxSystemdProbe};
     use super::unix_common::{
         run_command_checked, run_command_output, spawn_detached, write_text_file_atomic,
     };
     use super::{
-        parse_linux_systemd_config_dir, parse_linux_systemd_exec_start,
-        parse_linux_xdg_exec_binary_path, paths_equal, render_linux_systemd_unit,
-        render_linux_xdg_autostart_desktop, ServiceManager, ServiceMechanism, ServiceStatus,
-        LINUX_SYSTEMD_UNIT_NAME, LINUX_XDG_DESKTOP_NAME,
+        ServiceManager, ServiceMechanism, ServiceStatus, LINUX_SYSTEMD_UNIT_NAME,
+        LINUX_XDG_DESKTOP_NAME,
     };
     use crate::HostIpcError;
 
@@ -1719,15 +1981,6 @@ mod platform {
             .join(LINUX_XDG_DESKTOP_NAME))
     }
 
-    fn systemd_unit_targets_config_dir(target_config_dir: &Path) -> bool {
-        systemd_unit_path()
-            .ok()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .as_deref()
-            .and_then(parse_linux_systemd_config_dir)
-            .is_some_and(|dir| paths_equal(&dir, target_config_dir))
-    }
-
     async fn is_systemd_user_available() -> bool {
         matches!(
             run_command_output(
@@ -1754,65 +2007,54 @@ mod platform {
         )
     }
 
-    pub async fn inspect_autostart() -> (ServiceMechanism, bool, Option<PathBuf>) {
-        if is_systemd_user_available().await {
-            let Ok(unit_path) = systemd_unit_path() else {
-                return (ServiceMechanism::LinuxSystemdUser, false, None);
-            };
-            if !unit_path.is_file() || !is_systemd_unit_enabled().await {
-                return (ServiceMechanism::LinuxSystemdUser, false, None);
-            }
-            let registered = std::fs::read_to_string(unit_path)
-                .ok()
-                .as_deref()
-                .and_then(parse_linux_systemd_exec_start);
-            (ServiceMechanism::LinuxSystemdUser, true, registered)
-        } else {
-            let Ok(desktop_path) = xdg_desktop_path() else {
-                return (ServiceMechanism::LinuxXdgAutostart, false, None);
-            };
-            if !desktop_path.is_file() {
-                return (ServiceMechanism::LinuxXdgAutostart, false, None);
-            }
-            let registered = std::fs::read_to_string(desktop_path)
-                .ok()
-                .as_deref()
-                .and_then(parse_linux_xdg_exec_binary_path);
-            (ServiceMechanism::LinuxXdgAutostart, true, registered)
+    struct LiveLinuxSystemdProbe;
+
+    impl LinuxSystemdProbe for LiveLinuxSystemdProbe {
+        async fn is_systemd_user_available(&self) -> bool {
+            is_systemd_user_available().await
+        }
+
+        async fn is_systemd_unit_enabled(&self) -> bool {
+            is_systemd_unit_enabled().await
         }
     }
 
-    pub async fn install(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
-        let bin = mgr.require_expected_binary()?;
+    struct LiveLinuxServiceOps<'a> {
+        mgr: &'a ServiceManager,
+    }
 
-        if is_systemd_user_available().await {
-            let unit_path = systemd_unit_path()?;
-            let unit_text = render_linux_systemd_unit(bin, mgr.effective_custom_config_dir());
-            write_text_file_atomic(&unit_path, &unit_text)?;
+    impl LinuxSystemdProbe for LiveLinuxServiceOps<'_> {
+        async fn is_systemd_user_available(&self) -> bool {
+            is_systemd_user_available().await
+        }
 
+        async fn is_systemd_unit_enabled(&self) -> bool {
+            is_systemd_unit_enabled().await
+        }
+    }
+
+    impl LinuxServiceOps for LiveLinuxServiceOps<'_> {
+        fn write_text_file(&self, path: &Path, content: &str) -> Result<(), HostIpcError> {
+            write_text_file_atomic(path, content)
+        }
+
+        async fn systemd_daemon_reload(&self) -> Result<(), HostIpcError> {
             run_command_checked(
                 "systemctl",
                 vec![OsString::from("--user"), OsString::from("daemon-reload")],
             )
-            .await?;
+            .await
+        }
 
-            if mgr.probe_daemon().await.0 || !mgr.is_hostd_lock_released() {
-                let _ = run_command_output(
-                    "systemctl",
-                    vec![
-                        OsString::from("--user"),
-                        OsString::from("stop"),
-                        OsString::from(LINUX_SYSTEMD_UNIT_NAME),
-                    ],
-                )
-                .await;
-                if mgr.probe_daemon().await.0 {
-                    mgr.stop_daemon_via_ipc().await?;
-                } else {
-                    mgr.wait_for_daemon_stopped().await?;
-                }
-            }
+        async fn systemd_daemon_reload_best_effort(&self) {
+            let _ = run_command_output(
+                "systemctl",
+                vec![OsString::from("--user"), OsString::from("daemon-reload")],
+            )
+            .await;
+        }
 
+        async fn systemd_enable_now(&self) -> Result<(), HostIpcError> {
             run_command_checked(
                 "systemctl",
                 vec![
@@ -1822,24 +2064,10 @@ mod platform {
                     OsString::from(LINUX_SYSTEMD_UNIT_NAME),
                 ],
             )
-            .await?;
-
-            mgr.wait_for_daemon_ready().await?;
-            Ok(mgr.status().await)
-        } else {
-            let desktop_path = xdg_desktop_path()?;
-            let desktop_text =
-                render_linux_xdg_autostart_desktop(bin, mgr.effective_custom_config_dir());
-            write_text_file_atomic(&desktop_path, &desktop_text)?;
-            if mgr.probe_daemon().await.0 {
-                stop(mgr).await?;
-            }
-            start(mgr).await
+            .await
         }
-    }
 
-    pub async fn uninstall(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
-        if is_systemd_user_available().await {
+        async fn systemd_disable_now_best_effort(&self) {
             let _ = run_command_output(
                 "systemctl",
                 vec![
@@ -1850,43 +2078,9 @@ mod platform {
                 ],
             )
             .await;
-
-            if let Ok(unit_path) = systemd_unit_path() {
-                match std::fs::remove_file(unit_path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-
-            let _ = run_command_output(
-                "systemctl",
-                vec![OsString::from("--user"), OsString::from("daemon-reload")],
-            )
-            .await;
         }
 
-        if let Ok(desktop_path) = xdg_desktop_path() {
-            match std::fs::remove_file(desktop_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-
-        mgr.stop_daemon_via_ipc().await?;
-        Ok(mgr.status().await)
-    }
-
-    pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
-        if mgr.wait_for_start_precondition().await? {
-            return Ok(mgr.status().await);
-        }
-
-        let use_systemd = is_systemd_user_available().await
-            && systemd_unit_targets_config_dir(mgr.config_dir());
-
-        if use_systemd {
+        async fn systemd_start_unit(&self) -> Result<(), HostIpcError> {
             run_command_checked(
                 "systemctl",
                 vec![
@@ -1895,21 +2089,10 @@ mod platform {
                     OsString::from(LINUX_SYSTEMD_UNIT_NAME),
                 ],
             )
-            .await?;
-        } else {
-            let bin = mgr.require_expected_binary()?;
-            spawn_detached(bin, mgr.effective_custom_config_dir())?;
+            .await
         }
 
-        mgr.wait_for_daemon_ready().await?;
-        Ok(mgr.status().await)
-    }
-
-    pub async fn stop(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
-        let use_systemd = is_systemd_user_available().await
-            && systemd_unit_targets_config_dir(mgr.config_dir());
-
-        if use_systemd {
+        async fn systemd_stop_unit_best_effort(&self) {
             let _ = run_command_output(
                 "systemctl",
                 vec![
@@ -1919,15 +2102,102 @@ mod platform {
                 ],
             )
             .await;
-            if mgr.probe_daemon().await.0 {
-                mgr.stop_daemon_via_ipc().await?;
-            } else {
-                mgr.wait_for_daemon_stopped().await?;
-            }
-        } else {
-            mgr.stop_daemon_via_ipc().await?;
         }
 
+        async fn is_daemon_running(&self) -> bool {
+            self.mgr.probe_daemon().await.0
+        }
+
+        fn is_hostd_lock_released(&self) -> bool {
+            self.mgr.is_hostd_lock_released()
+        }
+
+        async fn wait_for_start_precondition(&self) -> Result<bool, HostIpcError> {
+            self.mgr.wait_for_start_precondition().await
+        }
+
+        async fn wait_for_daemon_ready(&self) -> Result<(), HostIpcError> {
+            self.mgr.wait_for_daemon_ready().await?;
+            Ok(())
+        }
+
+        async fn wait_for_daemon_stopped(&self) -> Result<(), HostIpcError> {
+            self.mgr.wait_for_daemon_stopped().await
+        }
+
+        async fn stop_daemon_via_ipc(&self) -> Result<(), HostIpcError> {
+            self.mgr.stop_daemon_via_ipc().await
+        }
+
+        fn spawn_detached(
+            &self,
+            bin: &Path,
+            custom_config_dir: Option<&Path>,
+        ) -> Result<(), HostIpcError> {
+            spawn_detached(bin, custom_config_dir)
+        }
+
+        fn spawn_detached_expected(
+            &self,
+            custom_config_dir: Option<&Path>,
+        ) -> Result<(), HostIpcError> {
+            let bin = self.mgr.require_expected_binary()?;
+            spawn_detached(bin, custom_config_dir)
+        }
+    }
+
+    pub async fn inspect_autostart() -> (ServiceMechanism, bool, Option<PathBuf>) {
+        let unit_path = systemd_unit_path().ok();
+        let desktop_path = xdg_desktop_path().ok();
+        linux_orchestration::inspect_autostart(
+            &LiveLinuxSystemdProbe,
+            unit_path.as_deref(),
+            desktop_path.as_deref(),
+        )
+        .await
+    }
+
+    pub async fn install(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let bin = mgr.require_expected_binary()?;
+        let unit_path = systemd_unit_path()?;
+        let desktop_path = xdg_desktop_path()?;
+        let ops = LiveLinuxServiceOps { mgr };
+        linux_orchestration::install(
+            &ops,
+            bin,
+            mgr.effective_custom_config_dir(),
+            &unit_path,
+            &desktop_path,
+        )
+        .await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn uninstall(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let unit_path = systemd_unit_path().ok();
+        let desktop_path = xdg_desktop_path().ok();
+        let ops = LiveLinuxServiceOps { mgr };
+        linux_orchestration::uninstall(&ops, unit_path.as_deref(), desktop_path.as_deref()).await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let unit_path = systemd_unit_path().ok();
+        let ops = LiveLinuxServiceOps { mgr };
+        linux_orchestration::start(
+            &ops,
+            unit_path.as_deref(),
+            mgr.config_dir(),
+            mgr.effective_custom_config_dir(),
+        )
+        .await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn stop(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let unit_path = systemd_unit_path().ok();
+        let ops = LiveLinuxServiceOps { mgr };
+        linux_orchestration::stop(&ops, unit_path.as_deref(), mgr.config_dir()).await?;
         Ok(mgr.status().await)
     }
 }
@@ -2479,5 +2749,569 @@ mod tests {
             .await
             .expect("unlocked hostd.lock should return immediately");
         assert!(quick_start.elapsed() < Duration::from_millis(500));
+    }
+
+    struct MockLinuxServiceOps {
+        systemd_available: bool,
+        systemd_unit_enabled: std::sync::atomic::AtomicBool,
+        fail_daemon_reload: bool,
+        fail_enable_now: bool,
+        fail_systemd_ready: std::sync::atomic::AtomicBool,
+        daemon_running: std::sync::atomic::AtomicBool,
+        lock_released: std::sync::atomic::AtomicBool,
+        expected_binary: Option<PathBuf>,
+        events: std::sync::Mutex<Vec<String>>,
+        spawned: std::sync::Mutex<Vec<(PathBuf, Option<PathBuf>)>>,
+    }
+
+    impl MockLinuxServiceOps {
+        fn new(systemd_available: bool) -> Self {
+            Self {
+                systemd_available,
+                systemd_unit_enabled: std::sync::atomic::AtomicBool::new(false),
+                fail_daemon_reload: false,
+                fail_enable_now: false,
+                fail_systemd_ready: std::sync::atomic::AtomicBool::new(false),
+                daemon_running: std::sync::atomic::AtomicBool::new(false),
+                lock_released: std::sync::atomic::AtomicBool::new(true),
+                expected_binary: None,
+                events: std::sync::Mutex::new(Vec::new()),
+                spawned: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn push_event(&self, event: impl Into<String>) {
+            self.events.lock().unwrap().push(event.into());
+        }
+
+        fn take_events(&self) -> Vec<String> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+
+        fn take_spawned(&self) -> Vec<(PathBuf, Option<PathBuf>)> {
+            std::mem::take(&mut *self.spawned.lock().unwrap())
+        }
+    }
+
+    impl linux_orchestration::LinuxSystemdProbe for MockLinuxServiceOps {
+        async fn is_systemd_user_available(&self) -> bool {
+            self.systemd_available
+        }
+
+        async fn is_systemd_unit_enabled(&self) -> bool {
+            self.systemd_unit_enabled
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl linux_orchestration::LinuxServiceOps for MockLinuxServiceOps {
+        fn write_text_file(&self, path: &Path, content: &str) -> Result<(), HostIpcError> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, content)?;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.push_event(format!("write:{name}"));
+            Ok(())
+        }
+
+        async fn systemd_daemon_reload(&self) -> Result<(), HostIpcError> {
+            self.push_event("systemd:daemon-reload");
+            if self.fail_daemon_reload {
+                return Err(HostIpcError::Service(
+                    "`systemctl --user daemon-reload` failed: simulated D-Bus failure".to_string(),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn systemd_daemon_reload_best_effort(&self) {
+            self.push_event("systemd:daemon-reload-best-effort");
+        }
+
+        async fn systemd_enable_now(&self) -> Result<(), HostIpcError> {
+            self.push_event("systemd:enable-now");
+            if self.fail_enable_now {
+                return Err(HostIpcError::Service(
+                    "`systemctl --user enable --now screenlink-hostd.service` failed: simulated error"
+                        .to_string(),
+                ));
+            }
+            self.systemd_unit_enabled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.daemon_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.lock_released
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn systemd_disable_now_best_effort(&self) {
+            self.push_event("systemd:disable-now");
+            self.systemd_unit_enabled
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn systemd_start_unit(&self) -> Result<(), HostIpcError> {
+            self.push_event("systemd:start");
+            self.daemon_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.lock_released
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn systemd_stop_unit_best_effort(&self) {
+            self.push_event("systemd:stop");
+            self.daemon_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.lock_released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn is_daemon_running(&self) -> bool {
+            self.daemon_running
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn is_hostd_lock_released(&self) -> bool {
+            self.lock_released.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn wait_for_start_precondition(&self) -> Result<bool, HostIpcError> {
+            Ok(self
+                .daemon_running
+                .load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        async fn wait_for_daemon_ready(&self) -> Result<(), HostIpcError> {
+            self.push_event("wait:ready");
+            if self
+                .fail_systemd_ready
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(HostIpcError::Service(
+                    "simulated systemd daemon readiness timeout".to_string(),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn wait_for_daemon_stopped(&self) -> Result<(), HostIpcError> {
+            self.push_event("wait:stopped");
+            Ok(())
+        }
+
+        async fn stop_daemon_via_ipc(&self) -> Result<(), HostIpcError> {
+            self.push_event("ipc:stop");
+            self.daemon_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.lock_released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn spawn_detached(
+            &self,
+            bin: &Path,
+            custom_config_dir: Option<&Path>,
+        ) -> Result<(), HostIpcError> {
+            self.push_event("spawn:detached");
+            self.spawned.lock().unwrap().push((
+                bin.to_path_buf(),
+                custom_config_dir.map(Path::to_path_buf),
+            ));
+            self.daemon_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.lock_released
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn spawn_detached_expected(
+            &self,
+            custom_config_dir: Option<&Path>,
+        ) -> Result<(), HostIpcError> {
+            let bin = self
+                .expected_binary
+                .as_deref()
+                .ok_or_else(|| HostIpcError::Service("expected binary not set".to_string()))?;
+            self.spawn_detached(bin, custom_config_dir)
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_install_falls_back_to_xdg_and_rolls_back_when_daemon_reload_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit_path = dir
+            .path()
+            .join("systemd")
+            .join("user")
+            .join(LINUX_SYSTEMD_UNIT_NAME);
+        let desktop_path = dir
+            .path()
+            .join("autostart")
+            .join(LINUX_XDG_DESKTOP_NAME);
+        let bin = Path::new("/opt/ScreenLink Host/100% Real/screenlink-hostd");
+        let custom_dir = Path::new("/home/tester/ScreenLink Config");
+
+        let mut ops = MockLinuxServiceOps::new(true);
+        ops.fail_daemon_reload = true;
+
+        let mechanism =
+            linux_orchestration::install(&ops, bin, Some(custom_dir), &unit_path, &desktop_path)
+                .await
+                .expect("daemon-reload failure should roll back systemd and fall back to XDG");
+
+        assert_eq!(mechanism, ServiceMechanism::LinuxXdgAutostart);
+        assert!(
+            !unit_path.exists(),
+            "partial systemd unit file must be removed during rollback"
+        );
+        assert!(
+            desktop_path.is_file(),
+            "XDG autostart .desktop file must be written on fallback"
+        );
+        assert_eq!(
+            ops.take_spawned(),
+            vec![(bin.to_path_buf(), Some(custom_dir.to_path_buf()))]
+        );
+        assert_eq!(
+            ops.take_events(),
+            vec![
+                format!("write:{LINUX_SYSTEMD_UNIT_NAME}"),
+                "systemd:daemon-reload".to_string(),
+                "systemd:disable-now".to_string(),
+                "systemd:daemon-reload-best-effort".to_string(),
+                format!("write:{LINUX_XDG_DESKTOP_NAME}"),
+                "spawn:detached".to_string(),
+                "wait:ready".to_string(),
+            ]
+        );
+
+        // Even though systemd_user_available is still true, status inspection must report the
+        // active XDG Autostart registration and its exact binary path.
+        let inspected = linux_orchestration::inspect_autostart(
+            &ops,
+            Some(&unit_path),
+            Some(&desktop_path),
+        )
+        .await;
+        assert_eq!(
+            inspected,
+            (
+                ServiceMechanism::LinuxXdgAutostart,
+                true,
+                Some(bin.to_path_buf()),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_install_falls_back_to_xdg_and_rolls_back_when_enable_now_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit_path = dir
+            .path()
+            .join("systemd")
+            .join("user")
+            .join(LINUX_SYSTEMD_UNIT_NAME);
+        let desktop_path = dir
+            .path()
+            .join("autostart")
+            .join(LINUX_XDG_DESKTOP_NAME);
+        let bin = Path::new("/usr/local/bin/screenlink-hostd");
+
+        let mut ops = MockLinuxServiceOps::new(true);
+        ops.fail_enable_now = true;
+        ops.daemon_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        ops.lock_released
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let mechanism = linux_orchestration::install(&ops, bin, None, &unit_path, &desktop_path)
+            .await
+            .expect("enable --now failure should roll back systemd and fall back to XDG");
+
+        assert_eq!(mechanism, ServiceMechanism::LinuxXdgAutostart);
+        assert!(!unit_path.exists());
+        assert!(desktop_path.is_file());
+        assert_eq!(ops.take_spawned(), vec![(bin.to_path_buf(), None)]);
+        assert_eq!(
+            ops.take_events(),
+            vec![
+                format!("write:{LINUX_SYSTEMD_UNIT_NAME}"),
+                "systemd:daemon-reload".to_string(),
+                "systemd:stop".to_string(),
+                "wait:stopped".to_string(),
+                "systemd:enable-now".to_string(),
+                "systemd:disable-now".to_string(),
+                "systemd:daemon-reload-best-effort".to_string(),
+                format!("write:{LINUX_XDG_DESKTOP_NAME}"),
+                "spawn:detached".to_string(),
+                "wait:ready".to_string(),
+            ]
+        );
+
+        let inspected = linux_orchestration::inspect_autostart(
+            &ops,
+            Some(&unit_path),
+            Some(&desktop_path),
+        )
+        .await;
+        assert_eq!(
+            inspected,
+            (
+                ServiceMechanism::LinuxXdgAutostart,
+                true,
+                Some(bin.to_path_buf()),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_install_falls_back_to_xdg_when_systemd_start_fails_readiness() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit_path = dir
+            .path()
+            .join("systemd")
+            .join("user")
+            .join(LINUX_SYSTEMD_UNIT_NAME);
+        let desktop_path = dir
+            .path()
+            .join("autostart")
+            .join(LINUX_XDG_DESKTOP_NAME);
+        let bin = Path::new("/opt/screenlink/screenlink-hostd");
+
+        let ops = MockLinuxServiceOps::new(true);
+        ops.fail_systemd_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mechanism = linux_orchestration::install(&ops, bin, None, &unit_path, &desktop_path)
+            .await
+            .expect("systemd start readiness failure should roll back and fall back to XDG");
+
+        assert_eq!(mechanism, ServiceMechanism::LinuxXdgAutostart);
+        assert!(!unit_path.exists());
+        assert!(desktop_path.is_file());
+        assert_eq!(ops.take_spawned(), vec![(bin.to_path_buf(), None)]);
+
+        let inspected = linux_orchestration::inspect_autostart(
+            &ops,
+            Some(&unit_path),
+            Some(&desktop_path),
+        )
+        .await;
+        assert_eq!(
+            inspected,
+            (
+                ServiceMechanism::LinuxXdgAutostart,
+                true,
+                Some(bin.to_path_buf()),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_inspect_autostart_precedence_and_stale_xdg_cleanup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit_path = dir
+            .path()
+            .join("systemd")
+            .join("user")
+            .join(LINUX_SYSTEMD_UNIT_NAME);
+        let desktop_path = dir
+            .path()
+            .join("autostart")
+            .join(LINUX_XDG_DESKTOP_NAME);
+        let systemd_bin = Path::new("/usr/bin/screenlink-hostd");
+        let xdg_bin = Path::new("/opt/ScreenLink Alt/screenlink-hostd");
+
+        // 1. Neither installed: mechanism reflects systemd availability.
+        let ops_systemd = MockLinuxServiceOps::new(true);
+        assert_eq!(
+            linux_orchestration::inspect_autostart(
+                &ops_systemd,
+                Some(&unit_path),
+                Some(&desktop_path),
+            )
+            .await,
+            (ServiceMechanism::LinuxSystemdUser, false, None)
+        );
+
+        let ops_no_systemd = MockLinuxServiceOps::new(false);
+        assert_eq!(
+            linux_orchestration::inspect_autostart(
+                &ops_no_systemd,
+                Some(&unit_path),
+                Some(&desktop_path),
+            )
+            .await,
+            (ServiceMechanism::LinuxXdgAutostart, false, None)
+        );
+
+        // 2. Only XDG .desktop exists, even while systemd is available -> reports LinuxXdgAutostart.
+        std::fs::create_dir_all(desktop_path.parent().unwrap()).unwrap();
+        std::fs::write(&desktop_path, render_linux_xdg_autostart_desktop(xdg_bin, None)).unwrap();
+        assert_eq!(
+            linux_orchestration::inspect_autostart(
+                &ops_systemd,
+                Some(&unit_path),
+                Some(&desktop_path),
+            )
+            .await,
+            (
+                ServiceMechanism::LinuxXdgAutostart,
+                true,
+                Some(xdg_bin.to_path_buf()),
+            )
+        );
+
+        // 3. Systemd unit exists on disk but is NOT enabled -> falls through to XDG .desktop.
+        std::fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        std::fs::write(&unit_path, render_linux_systemd_unit(systemd_bin, None)).unwrap();
+        assert_eq!(
+            linux_orchestration::inspect_autostart(
+                &ops_systemd,
+                Some(&unit_path),
+                Some(&desktop_path),
+            )
+            .await,
+            (
+                ServiceMechanism::LinuxXdgAutostart,
+                true,
+                Some(xdg_bin.to_path_buf()),
+            )
+        );
+
+        // 4. Systemd unit exists AND is enabled while systemd is available -> systemd takes precedence.
+        ops_systemd
+            .systemd_unit_enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            linux_orchestration::inspect_autostart(
+                &ops_systemd,
+                Some(&unit_path),
+                Some(&desktop_path),
+            )
+            .await,
+            (
+                ServiceMechanism::LinuxSystemdUser,
+                true,
+                Some(systemd_bin.to_path_buf()),
+            )
+        );
+
+        // 5. Same files when systemd is NOT available -> reports LinuxXdgAutostart.
+        assert_eq!(
+            linux_orchestration::inspect_autostart(
+                &ops_no_systemd,
+                Some(&unit_path),
+                Some(&desktop_path),
+            )
+            .await,
+            (
+                ServiceMechanism::LinuxXdgAutostart,
+                true,
+                Some(xdg_bin.to_path_buf()),
+            )
+        );
+
+        // 6. Successful systemd install cleans up any stale XDG .desktop file.
+        let mechanism =
+            linux_orchestration::install(&ops_systemd, systemd_bin, None, &unit_path, &desktop_path)
+                .await
+                .expect("systemd install should succeed");
+        assert_eq!(mechanism, ServiceMechanism::LinuxSystemdUser);
+        assert!(unit_path.is_file());
+        assert!(
+            !desktop_path.exists(),
+            "stale XDG .desktop entry should be removed after successful systemd install"
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_start_stop_uninstall_stay_consistent_after_xdg_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unit_path = dir
+            .path()
+            .join("systemd")
+            .join("user")
+            .join(LINUX_SYSTEMD_UNIT_NAME);
+        let desktop_path = dir
+            .path()
+            .join("autostart")
+            .join(LINUX_XDG_DESKTOP_NAME);
+        let config_dir = dir.path().join("config");
+        let bin = Path::new("/opt/screenlink/screenlink-hostd");
+
+        let mut ops = MockLinuxServiceOps::new(true);
+        ops.fail_enable_now = true;
+        ops.expected_binary = Some(bin.to_path_buf());
+
+        // Install falls back to XDG while systemd_available == true.
+        let mechanism = linux_orchestration::install(
+            &ops,
+            bin,
+            Some(&config_dir),
+            &unit_path,
+            &desktop_path,
+        )
+        .await
+        .expect("fallback install should succeed");
+        assert_eq!(mechanism, ServiceMechanism::LinuxXdgAutostart);
+        let _ = ops.take_events();
+        let _ = ops.take_spawned();
+
+        // stop() must use IPC stop (not systemctl stop) because no systemd unit exists.
+        linux_orchestration::stop(&ops, Some(&unit_path), &config_dir)
+            .await
+            .expect("stop after XDG fallback should succeed");
+        assert_eq!(ops.take_events(), vec!["ipc:stop".to_string()]);
+
+        // start() must use spawn_detached (not systemctl start) because no systemd unit exists.
+        linux_orchestration::start(&ops, Some(&unit_path), &config_dir, Some(&config_dir))
+            .await
+            .expect("start after XDG fallback should succeed");
+        assert_eq!(
+            ops.take_events(),
+            vec!["spawn:detached".to_string(), "wait:ready".to_string()]
+        );
+        assert_eq!(
+            ops.take_spawned(),
+            vec![(bin.to_path_buf(), Some(config_dir.clone()))]
+        );
+
+        // uninstall() must remove XDG .desktop and stop daemon via IPC.
+        linux_orchestration::uninstall(&ops, Some(&unit_path), Some(&desktop_path))
+            .await
+            .expect("uninstall after XDG fallback should succeed");
+        assert!(!unit_path.exists());
+        assert!(!desktop_path.exists());
+        assert_eq!(
+            linux_orchestration::inspect_autostart(&ops, Some(&unit_path), Some(&desktop_path))
+                .await,
+            (ServiceMechanism::LinuxSystemdUser, false, None)
+        );
+
+        // uninstall() also removes both unit and XDG .desktop even when systemd is unavailable.
+        std::fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(desktop_path.parent().unwrap()).unwrap();
+        std::fs::write(&unit_path, render_linux_systemd_unit(bin, Some(&config_dir))).unwrap();
+        std::fs::write(
+            &desktop_path,
+            render_linux_xdg_autostart_desktop(bin, Some(&config_dir)),
+        )
+        .unwrap();
+
+        let ops_no_systemd = MockLinuxServiceOps::new(false);
+        linux_orchestration::uninstall(&ops_no_systemd, Some(&unit_path), Some(&desktop_path))
+            .await
+            .expect("uninstall without systemd should remove both files");
+        assert!(!unit_path.exists());
+        assert!(!desktop_path.exists());
+        assert_eq!(ops_no_systemd.take_events(), vec!["ipc:stop".to_string()]);
     }
 }

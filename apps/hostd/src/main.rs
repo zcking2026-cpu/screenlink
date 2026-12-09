@@ -550,27 +550,37 @@ async fn run_trust(config_dir: PathBuf, cmd: TrustCommand, json: bool) -> Result
             let revoked = match HostIpcConnection::connect(&config_dir, IpcClientKind::Cli, false)
                 .await
             {
-                Ok((conn, ..)) => {
-                    let reply = conn
-                        .request(IpcRequest::RevokeTrustedPeer {
-                            device_id: device_id.clone(),
-                        })
-                        .await?;
-                    conn.close();
-                    match reply {
-                        IpcResponsePayload::Revoked(revoked) => revoked,
-                        other => {
-                            return Err(format!(
-                                "unexpected IPC response for trust revoke: {other:?}"
-                            )
-                            .into());
+                Ok((conn, ..)) => revoke_trusted_peer_via_ipc(conn, device_id.clone()).await?,
+                Err(HostIpcError::NotRunning) => match paths::acquire_hostd_lock(&config_dir) {
+                    Ok(lock) => {
+                        let mut store =
+                            TrustedPeerStore::load(config_dir.join("trusted_peers.json"))?;
+                        let revoked = store.revoke(&device_id)?;
+                        drop(lock);
+                        revoked
+                    }
+                    Err(HostIpcError::AlreadyRunning) => {
+                        match HostIpcConnection::connect(&config_dir, IpcClientKind::Cli, false)
+                            .await
+                        {
+                            Ok((conn, ..)) => {
+                                revoke_trusted_peer_via_ipc(conn, device_id.clone()).await?
+                            }
+                            Err(
+                                HostIpcError::NotRunning
+                                | HostIpcError::Disconnected
+                                | HostIpcError::Timeout,
+                            ) => {
+                                return Err(
+                                    "host daemon is starting or shutting down (hostd.lock is held); retry shortly"
+                                        .into(),
+                                );
+                            }
+                            Err(err) => return Err(err.into()),
                         }
                     }
-                }
-                Err(HostIpcError::NotRunning) => {
-                    let mut store = TrustedPeerStore::load(config_dir.join("trusted_peers.json"))?;
-                    store.revoke(&device_id)?
-                }
+                    Err(err) => return Err(err.into()),
+                },
                 Err(err) => return Err(err.into()),
             };
 
@@ -589,6 +599,20 @@ async fn run_trust(config_dir: PathBuf, cmd: TrustCommand, json: bool) -> Result
             }
             Ok(())
         }
+    }
+}
+
+async fn revoke_trusted_peer_via_ipc(
+    conn: HostIpcConnection,
+    device_id: DeviceId,
+) -> Result<bool, DynError> {
+    let reply = conn
+        .request(IpcRequest::RevokeTrustedPeer { device_id })
+        .await;
+    conn.close();
+    match reply? {
+        IpcResponsePayload::Revoked(revoked) => Ok(revoked),
+        other => Err(format!("unexpected IPC response for trust revoke: {other:?}").into()),
     }
 }
 
