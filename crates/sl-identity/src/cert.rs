@@ -16,6 +16,7 @@ const CERT_COMMON_NAME: &str = "ScreenLink Device";
 const CERT_SAN_DNS: &str = "screenlink.local";
 const CERT_FILE_NAME: &str = "identity.crt";
 const KEY_FILE_NAME: &str = "identity.key";
+const LOCK_FILE_NAME: &str = ".identity.lock";
 const CERT_VALIDITY_DAYS: i64 = 365 * 20 + 5;
 const CLOCK_SKEW_GRACE_HOURS: i64 = 1;
 
@@ -38,6 +39,18 @@ impl fmt::Debug for DeviceIdentity {
 
 impl DeviceIdentity {
     pub fn load_or_generate(dir: &Path) -> Result<Self, IdentityError> {
+        std::fs::create_dir_all(dir)?;
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_opts.mode(0o600);
+        }
+        let lock_file = lock_opts.open(&lock_path)?;
+        lock_file.lock()?;
+
         let cert_path = dir.join(CERT_FILE_NAME);
         let key_path = dir.join(KEY_FILE_NAME);
 
@@ -57,7 +70,6 @@ impl DeviceIdentity {
                 })
             }
             (false, false) => {
-                std::fs::create_dir_all(dir)?;
                 let generated = generate_ed25519_identity()?;
 
                 atomic_write_file(&key_path, &generated.key_pkcs8_der, true)?;
@@ -148,4 +160,30 @@ fn validate_key_matches_device_id(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_load_or_generate_produces_single_valid_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = dir.path().to_path_buf();
+                let b = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    DeviceIdentity::load_or_generate(&p).expect("load_or_generate")
+                })
+            })
+            .collect();
+        let ids: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().device_id)
+            .collect();
+        assert!(ids.iter().all(|id| id == &ids[0]));
+    }
 }

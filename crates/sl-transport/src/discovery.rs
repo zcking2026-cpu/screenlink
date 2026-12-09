@@ -123,7 +123,7 @@ fn create_discovery_socket(port: u16, multicast_ip: Ipv4Addr) -> Result<UdpSocke
 
 pub struct LanDiscoveryService {
     local_addr: SocketAddr,
-    beacon: Arc<Mutex<DiscoveryBeacon>>,
+    beacon: Arc<Mutex<Option<DiscoveryBeacon>>>,
     table: Arc<Mutex<DiscoveryTable>>,
     beacon_changed: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
@@ -132,6 +132,22 @@ pub struct LanDiscoveryService {
 
 impl LanDiscoveryService {
     pub fn start(beacon: DiscoveryBeacon, port: u16) -> Result<Self, TransportError> {
+        let local_prefix = beacon.device_id_prefix;
+        Self::start_internal(local_prefix, Some(beacon), port)
+    }
+
+    pub fn start_passive(
+        local_device_id_prefix: [u8; 8],
+        port: u16,
+    ) -> Result<Self, TransportError> {
+        Self::start_internal(local_device_id_prefix, None, port)
+    }
+
+    fn start_internal(
+        local_prefix: [u8; 8],
+        beacon: Option<DiscoveryBeacon>,
+        port: u16,
+    ) -> Result<Self, TransportError> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
             TransportError::InvalidConfig(
                 "LanDiscoveryService::start requires an active Tokio runtime".into(),
@@ -155,6 +171,7 @@ impl LanDiscoveryService {
             socket,
             multicast_ip,
             target_port,
+            local_prefix,
             Arc::clone(&beacon),
             Arc::clone(&table),
             Arc::clone(&beacon_changed),
@@ -184,7 +201,7 @@ impl LanDiscoveryService {
     pub fn update_beacon(&self, beacon: DiscoveryBeacon) {
         {
             let mut guard = self.beacon.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = beacon;
+            *guard = Some(beacon);
         }
         self.beacon_changed.notify_one();
     }
@@ -205,11 +222,13 @@ impl Drop for LanDiscoveryService {
 
 async fn send_beacon_once(
     socket: &UdpSocket,
-    beacon: &Mutex<DiscoveryBeacon>,
+    beacon: &Mutex<Option<DiscoveryBeacon>>,
     multicast_dest: SocketAddr,
     broadcast_dest: SocketAddr,
 ) {
-    let snapshot = beacon.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(snapshot) = beacon.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
     let payload = match encode_discovery_beacon(&snapshot) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -226,11 +245,13 @@ async fn send_beacon_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_discovery_loop(
     socket: UdpSocket,
     multicast_ip: Ipv4Addr,
     target_port: u16,
-    beacon: Arc<Mutex<DiscoveryBeacon>>,
+    local_prefix: [u8; 8],
+    beacon: Arc<Mutex<Option<DiscoveryBeacon>>>,
     table: Arc<Mutex<DiscoveryTable>>,
     beacon_changed: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -269,10 +290,6 @@ async fn run_discovery_loop(
                                 {
                                     continue;
                                 }
-                                let local_prefix = beacon
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .device_id_prefix;
                                 if peer_beacon.device_id_prefix == local_prefix {
                                     continue;
                                 }
@@ -294,5 +311,116 @@ async fn run_discovery_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sl_protocol::OsKind;
+
+    #[tokio::test]
+    async fn passive_discovery_receives_remotes_filters_self_and_never_emits_beacons() {
+        let passive_prefix = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02];
+        let remote_prefix = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        // Phase 1: Passive listener receives remote beacons, filters local prefix.
+        let passive = LanDiscoveryService::start_passive(passive_prefix, 0)
+            .expect("start passive discovery");
+        let port = passive.local_addr().port();
+        assert_ne!(port, 0);
+
+        let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind sender");
+        let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+
+        let self_beacon = DiscoveryBeacon {
+            protocol_version: PROTOCOL_VERSION,
+            device_id_prefix: passive_prefix,
+            display_name: "Self-Controller".to_string(),
+            os_kind: OsKind::Windows,
+            quic_port: 27890,
+            accepting_connections: true,
+        };
+        let remote_beacon = DiscoveryBeacon {
+            protocol_version: PROTOCOL_VERSION,
+            device_id_prefix: remote_prefix,
+            display_name: "Remote-Host".to_string(),
+            os_kind: OsKind::MacOS,
+            quic_port: 27890,
+            accepting_connections: true,
+        };
+
+        sender
+            .send_to(
+                &encode_discovery_beacon(&self_beacon).expect("encode self"),
+                target,
+            )
+            .await
+            .expect("send self beacon");
+        sender
+            .send_to(
+                &encode_discovery_beacon(&remote_beacon).expect("encode remote"),
+                target,
+            )
+            .await
+            .expect("send remote beacon");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let peers = loop {
+            let current = passive.peers();
+            if !current.is_empty() {
+                break current;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for remote beacon in passive.peers()"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].beacon, remote_beacon);
+        assert_eq!(peers[0].addr.port(), 27890);
+
+        // Give a brief window to ensure self_beacon wasn't merely delayed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let peers_after = passive.peers();
+        assert_eq!(peers_after.len(), 1);
+        assert_eq!(peers_after[0].beacon.device_id_prefix, remote_prefix);
+
+        passive.shutdown();
+
+        // Phase 2: Observer bound on port P before starting passive2 verifies zero beacons emitted over 600ms.
+        let multicast_ip: Ipv4Addr = DISCOVERY_MULTICAST_V4.parse().unwrap();
+        let observer = create_discovery_socket(0, multicast_ip).expect("bind observer");
+        let obs_port = observer.local_addr().expect("observer addr").port();
+
+        let passive2 = LanDiscoveryService::start_passive(passive_prefix, obs_port)
+            .expect("start passive2 on observer port");
+
+        let mut buf = [0u8; MAX_DISCOVERY_PACKET_BYTES + 64];
+        let wait_until = tokio::time::Instant::now() + Duration::from_millis(600);
+        loop {
+            let remaining = wait_until.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, observer.recv_from(&mut buf)).await {
+                Err(_) => break,
+                Ok(Ok((len, _src))) => {
+                    if let Ok(decoded) = decode_discovery_beacon(&buf[..len]) {
+                        assert_ne!(
+                            decoded.device_id_prefix, passive_prefix,
+                            "passive discovery must never emit discovery beacons"
+                        );
+                    }
+                }
+                Ok(Err(err)) => panic!("observer recv_from failed: {err}"),
+            }
+        }
+
+        passive2.shutdown();
     }
 }
