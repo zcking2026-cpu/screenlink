@@ -8,12 +8,14 @@ import { type ActiveIncomingHostSession, type MainTab, Sidebar } from "./compone
 import { TransfersView, isTransferActive } from "./components/TransfersView";
 import { TrustedDevicesView } from "./components/TrustedDevicesView";
 import {
+  type ActiveIncomingSessionInfo,
   type AppPreferences,
   type BatchSummary,
   type CoreEvent,
   type DiscoveredPeerInfo,
   type HostApprovalDecision,
   type HostApprovalRequest,
+  type HostServiceStatusDto,
   type LocalInfoDto,
   type PermissionReport,
   type PortFallbackNotice,
@@ -21,6 +23,7 @@ import {
   type TrustedPeerInfo,
   isTauriRuntime,
   onCoreEvent,
+  onHostDaemonState,
   tauriApi,
 } from "./lib/tauriApi";
 import { probeWebGl2MaxTextureSize } from "./lib/webglRenderer";
@@ -44,10 +47,26 @@ function applyDocumentTheme(theme: string | undefined): void {
   }
 }
 
+function mapIncomingSession(
+  incoming: ActiveIncomingSessionInfo | null
+): ActiveIncomingHostSession | null {
+  if (!incoming) return null;
+  return {
+    deviceId: incoming.device_id,
+    displayName: incoming.display_name,
+    osKind: incoming.os_kind,
+    remoteIp: incoming.remote_ip,
+    trusted: incoming.trusted,
+  };
+}
+
 function MainAppWindow() {
   const [activeTab, setActiveTab] = useState<MainTab>("devices");
   const [localInfo, setLocalInfo] = useState<LocalInfoDto | null>(null);
   const [permissions, setPermissions] = useState<PermissionReport | null>(null);
+  const [hostService, setHostService] = useState<HostServiceStatusDto | null>(null);
+  const [hostServiceBusy, setHostServiceBusy] = useState(false);
+  const [hostServiceError, setHostServiceError] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeerInfo[]>([]);
   const [trustedPeers, setTrustedPeers] = useState<TrustedPeerInfo[]>([]);
@@ -65,8 +84,23 @@ function MainAppWindow() {
   const maxTextureSizeRef = useRef<number>(4096);
   const dismissedPortFallbackKeyRef = useRef<string | null>(null);
   const dismissedElevationMsgRef = useRef<string | null>(null);
+  const prevDaemonConnectedRef = useRef<boolean | null>(null);
+  const hostServiceBusyRef = useRef(false);
   useEffect(() => {
     maxTextureSizeRef.current = probeWebGl2MaxTextureSize();
+  }, []);
+
+  const applyHostServiceStatus = useCallback((status: HostServiceStatusDto) => {
+    setHostService(status);
+    if (status.daemon_connected) {
+      setApprovalQueue(status.pending_approvals);
+      setActiveIncoming(mapIncomingSession(status.active_incoming));
+    } else {
+      setApprovalQueue([]);
+      setActiveIncoming(null);
+      setPortFallback(null);
+      setElevationNotice(null);
+    }
   }, []);
 
   const refreshLocalAndPerms = useCallback(async () => {
@@ -83,10 +117,16 @@ function MainAppWindow() {
         if (dismissedPortFallbackKeyRef.current !== pfKey) {
           setPortFallback(pf);
         }
+      } else {
+        setPortFallback(null);
       }
       const elev = infoRes.value.last_elevation_notice;
-      if (elev && dismissedElevationMsgRef.current !== elev) {
-        setElevationNotice(elev);
+      if (elev) {
+        if (dismissedElevationMsgRef.current !== elev) {
+          setElevationNotice(elev);
+        }
+      } else {
+        setElevationNotice(null);
       }
     }
     if (permRes.status === "fulfilled") {
@@ -119,8 +159,17 @@ function MainAppWindow() {
     if (!isTauriRuntime()) return;
 
     const bootstrap = async () => {
-      await refreshLocalAndPerms();
       await Promise.all([
+        refreshLocalAndPerms(),
+        tauriApi
+          .getHostServiceStatus()
+          .then((status) => {
+            if (prevDaemonConnectedRef.current === null) {
+              prevDaemonConnectedRef.current = status.daemon_connected;
+            }
+            applyHostServiceStatus(status);
+          })
+          .catch(() => {}),
         refreshDiscovered(),
         refreshTrusted(),
         tauriApi
@@ -138,7 +187,46 @@ function MainAppWindow() {
       void refreshDiscovered();
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [refreshLocalAndPerms, refreshDiscovered, refreshTrusted]);
+  }, [applyHostServiceStatus, refreshLocalAndPerms, refreshDiscovered, refreshTrusted]);
+
+  // Host daemon state subscription
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const handleDaemonState = (status: HostServiceStatusDto) => {
+      if (!active) return;
+      const prevConnected = prevDaemonConnectedRef.current;
+      prevDaemonConnectedRef.current = status.daemon_connected;
+      applyHostServiceStatus(status);
+      void refreshLocalAndPerms();
+      void refreshTrusted();
+      void refreshDiscovered();
+      if (status.daemon_connected && prevConnected !== true) {
+        void tauriApi
+          .getPreferences()
+          .then((p) => {
+            if (!active) return;
+            setPrefs(p);
+            applyDocumentTheme(p.theme);
+          })
+          .catch(() => {});
+      }
+    };
+
+    void onHostDaemonState(handleDaemonState).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [applyHostServiceStatus, refreshLocalAndPerms, refreshTrusted, refreshDiscovered]);
 
   // CoreEvent subscription
   useEffect(() => {
@@ -158,6 +246,12 @@ function MainAppWindow() {
 
       if ("HostApprovalExpired" in ev) {
         const { request_id } = ev.HostApprovalExpired;
+        setApprovalQueue((prev) => prev.filter((r) => r.request_id !== request_id));
+        return;
+      }
+
+      if ("HostApprovalResolved" in ev) {
+        const { request_id } = ev.HostApprovalResolved;
         setApprovalQueue((prev) => prev.filter((r) => r.request_id !== request_id));
         return;
       }
@@ -254,6 +348,65 @@ function MainAppWindow() {
   }, [refreshLocalAndPerms, refreshTrusted, refreshDiscovered]);
 
   // Actions
+  const runHostServiceAction = useCallback(
+    async (action: () => Promise<HostServiceStatusDto>, label: string) => {
+      if (hostServiceBusyRef.current) return;
+      hostServiceBusyRef.current = true;
+      setHostServiceBusy(true);
+      setHostServiceError(null);
+      setConnectError(null);
+      try {
+        const prevConnected = prevDaemonConnectedRef.current;
+        const next = await action();
+        prevDaemonConnectedRef.current = next.daemon_connected;
+        applyHostServiceStatus(next);
+        await Promise.all([refreshLocalAndPerms(), refreshTrusted(), refreshDiscovered()]);
+        if (next.daemon_connected && prevConnected !== true) {
+          await tauriApi
+            .getPreferences()
+            .then((p) => {
+              setPrefs(p);
+              applyDocumentTheme(p.theme);
+            })
+            .catch(() => {});
+        }
+      } catch (err) {
+        const msg = `${label}失败：${String(err)}`;
+        setHostServiceError(msg);
+        setConnectError(msg);
+      } finally {
+        hostServiceBusyRef.current = false;
+        setHostServiceBusy(false);
+      }
+    },
+    [applyHostServiceStatus, refreshLocalAndPerms, refreshTrusted, refreshDiscovered]
+  );
+
+  const handleStartHostService = useCallback(
+    () => runHostServiceAction(() => tauriApi.startHostService(), "启动监听服务"),
+    [runHostServiceAction]
+  );
+
+  const handleStopHostService = useCallback(
+    () => runHostServiceAction(() => tauriApi.stopHostService(), "停止监听服务"),
+    [runHostServiceAction]
+  );
+
+  const handleRestartHostService = useCallback(
+    () => runHostServiceAction(() => tauriApi.restartHostService(), "重启监听服务"),
+    [runHostServiceAction]
+  );
+
+  const handleInstallHostService = useCallback(
+    () => runHostServiceAction(() => tauriApi.installHostService(), "注册登录自启服务"),
+    [runHostServiceAction]
+  );
+
+  const handleUninstallHostService = useCallback(
+    () => runHostServiceAction(() => tauriApi.uninstallHostService(), "取消登录自启服务"),
+    [runHostServiceAction]
+  );
+
   const handleToggleAccepting = async (next: boolean) => {
     try {
       await tauriApi.setAcceptingConnections(next);
@@ -372,12 +525,15 @@ function MainAppWindow() {
         onSelectTab={setActiveTab}
         localInfo={localInfo}
         permissions={permissions}
+        hostService={hostService}
+        hostServiceBusy={hostServiceBusy}
         activeIncoming={activeIncoming}
         activeTransferCount={activeTransferCount}
         trustedCount={trustedPeers.length}
         discoveredCount={discoveredPeers.length}
         onToggleAccepting={handleToggleAccepting}
         onDisconnectIncoming={handleDisconnectIncoming}
+        onStartHostService={handleStartHostService}
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -436,8 +592,16 @@ function MainAppWindow() {
               prefs={prefs}
               localInfo={localInfo}
               permissions={permissions}
+              hostService={hostService}
+              hostServiceBusy={hostServiceBusy}
+              hostServiceError={hostServiceError}
               onUpdatePreferences={handleUpdatePreferences}
               onToggleAccepting={handleToggleAccepting}
+              onInstallHostService={handleInstallHostService}
+              onUninstallHostService={handleUninstallHostService}
+              onStartHostService={handleStartHostService}
+              onStopHostService={handleStopHostService}
+              onRestartHostService={handleRestartHostService}
             />
           )}
         </div>

@@ -1,5 +1,10 @@
 import { useState } from "react";
-import type { LocalInfoDto, OsKind, PermissionReport } from "../lib/tauriApi";
+import type {
+  HostServiceStatusDto,
+  LocalInfoDto,
+  OsKind,
+  PermissionReport,
+} from "../lib/tauriApi";
 import {
   ArrowUpDownIcon,
   CheckIcon,
@@ -26,12 +31,15 @@ interface SidebarProps {
   onSelectTab: (tab: MainTab) => void;
   localInfo: LocalInfoDto | null;
   permissions: PermissionReport | null;
+  hostService: HostServiceStatusDto | null;
+  hostServiceBusy?: boolean;
   activeIncoming: ActiveIncomingHostSession | null;
   activeTransferCount: number;
   trustedCount: number;
   discoveredCount: number;
   onToggleAccepting: (next: boolean) => Promise<void>;
   onDisconnectIncoming: () => Promise<void>;
+  onStartHostService?: () => Promise<void>;
 }
 
 export function Sidebar({
@@ -39,21 +47,27 @@ export function Sidebar({
   onSelectTab,
   localInfo,
   permissions,
+  hostService,
+  hostServiceBusy = false,
   activeIncoming,
   activeTransferCount,
   trustedCount,
   discoveredCount,
   onToggleAccepting,
   onDisconnectIncoming,
+  onStartHostService,
 }: SidebarProps) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [toggling, setToggling] = useState(false);
 
+  const daemonStopped = hostService !== null && !hostService.daemon_connected;
+  const daemonConnected = Boolean(hostService?.daemon_connected);
   const waylandBlocked = Boolean(permissions?.wayland_host_blocked);
   const macPermsMissing =
+    !daemonStopped &&
     permissions !== null &&
     (!permissions.screen_recording_granted || !permissions.accessibility_granted);
-  const hostDisabled = waylandBlocked || !localInfo?.host_active;
+  const hostDisabled = daemonStopped || waylandBlocked || !localInfo?.host_active;
 
   const handleCopyCode = async () => {
     if (!localInfo) return;
@@ -140,28 +154,35 @@ export function Sidebar({
                 {localInfo?.display_name ?? "正在初始化…"}
               </div>
               <div className="tabular-nums text-[11px] text-[var(--sl-text-secondary)]">
-                {localInfo && localInfo.quic_port > 0
-                  ? `UDP :${localInfo.quic_port}`
-                  : waylandBlocked
-                    ? "仅主控模式"
-                    : "端口未监听"}
+                {daemonStopped
+                  ? "后台监听未运行"
+                  : daemonConnected && localInfo && localInfo.quic_port > 0
+                    ? `后台常驻 · UDP :${localInfo.quic_port}`
+                    : localInfo && localInfo.quic_port > 0
+                      ? `UDP :${localInfo.quic_port}`
+                      : waylandBlocked
+                        ? "仅主控模式"
+                        : "端口未监听"}
               </div>
             </div>
           </div>
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor:
-                localInfo?.accepting_connections && localInfo?.host_active
+              backgroundColor: daemonStopped
+                ? "var(--sl-text-tertiary)"
+                : localInfo?.accepting_connections && localInfo?.host_active
                   ? "var(--sl-green)"
                   : waylandBlocked || macPermsMissing
                     ? "var(--sl-orange)"
                     : "var(--sl-text-tertiary)",
             }}
             title={
-              localInfo?.accepting_connections && localInfo?.host_active
-                ? "正在监听局域网连接"
-                : "未开启被控服务"
+              daemonStopped
+                ? "后台监听服务未运行"
+                : localInfo?.accepting_connections && localInfo?.host_active
+                  ? "正在监听局域网连接"
+                  : "未开启被控服务"
             }
           />
         </div>
@@ -179,16 +200,31 @@ export function Sidebar({
             onClick={handleSwitch}
             className="sl-switch"
             title={
-              waylandBlocked
-                ? "当前为 Linux Wayland 会话，仅支持作为控制端"
-                : !localInfo?.host_active
-                  ? "请先授予系统所需权限以开启被控服务"
-                  : "开启或暂停接受局域网远程控制"
+              daemonStopped
+                ? "请先启动后台监听服务"
+                : waylandBlocked
+                  ? "当前为 Linux Wayland 会话，仅支持作为控制端"
+                  : !localInfo?.host_active
+                    ? "请先授予系统所需权限以开启被控服务"
+                    : "开启或暂停接受局域网远程控制"
             }
           >
             <span className="sl-switch-thumb" />
           </button>
         </div>
+
+        {/* One-Click Host Daemon Start */}
+        {daemonStopped && hostService.hostd_binary_found && (
+          <button
+            type="button"
+            disabled={hostServiceBusy}
+            onClick={() => void onStartHostService?.()}
+            className="sl-btn sl-btn-secondary sl-btn-sm mt-2.5 w-full"
+          >
+            <PowerIcon size={13} />
+            <span>{hostServiceBusy ? "正在启动…" : "启动监听服务"}</span>
+          </button>
+        )}
 
         {/* Local Fingerprint Badge */}
         {localInfo && (
@@ -290,15 +326,20 @@ export function Sidebar({
           <span
             className="h-1.5 w-1.5 rounded-full"
             style={{
-              backgroundColor:
-                waylandBlocked || macPermsMissing ? "var(--sl-orange)" : "var(--sl-green)",
+              backgroundColor: daemonStopped
+                ? "var(--sl-text-tertiary)"
+                : waylandBlocked || macPermsMissing
+                  ? "var(--sl-orange)"
+                  : "var(--sl-green)",
             }}
           />
-          {waylandBlocked
-            ? "Wayland 仅主控"
-            : macPermsMissing
-              ? "需系统权限"
-              : "mTLS 加密就绪"}
+          {daemonStopped
+            ? "监听服务未运行"
+            : waylandBlocked
+              ? "Wayland 仅主控"
+              : macPermsMissing
+                ? "需系统权限"
+                : "mTLS 加密就绪"}
         </span>
         <span className="tabular-nums text-[10.5px] opacity-75">v0.1</span>
       </div>

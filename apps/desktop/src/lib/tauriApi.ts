@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export const CORE_EVENT_TOPIC = "screenlink://core-event";
+export const HOST_DAEMON_STATE_TOPIC = "screenlink://host-daemon-state";
 
 // --- Protocol & Core DTOs (matching Rust serde JSON shapes 100% verbatim) ---
 
@@ -72,6 +73,33 @@ export type HostApprovalDecision =
   | "ReplaceActiveAndTrust";
 
 export type HostConfirmAction = "ConfirmFirstUse" | "RePairAndReplace" | "Reject";
+
+export type ServiceMechanism =
+  | "MacOsLaunchAgent"
+  | "WindowsRegistryRun"
+  | "LinuxSystemdUser"
+  | "LinuxXdgAutostart";
+
+export interface ActiveIncomingSessionInfo {
+  device_id: string;
+  display_name: string;
+  os_kind: OsKind;
+  remote_ip: string;
+  trusted: boolean;
+}
+
+export interface HostServiceStatusDto {
+  daemon_connected: boolean;
+  daemon_pid: number | null;
+  autostart_installed: boolean;
+  path_mismatch: boolean;
+  hostd_binary_found: boolean;
+  hostd_binary_path: string | null;
+  registered_binary_path: string | null;
+  service_mechanism: ServiceMechanism;
+  pending_approvals: HostApprovalRequest[];
+  active_incoming: ActiveIncomingSessionInfo | null;
+}
 
 export interface PortFallbackNotice {
   requested: number;
@@ -331,6 +359,7 @@ export interface AppPreferences {
 export type CoreEvent =
   | { HostApprovalRequested: HostApprovalRequest }
   | { HostApprovalExpired: { request_id: number; device_id: string } }
+  | { HostApprovalResolved: { request_id: number } }
   | {
       HostSessionConnected: {
         device_id: string;
@@ -393,6 +422,12 @@ export function isTauriRuntime(): boolean {
 // --- Typed IPC Command Wrappers (matching apps/desktop/src-tauri/src/commands.rs) ---
 
 export const tauriApi = {
+  getHostServiceStatus: () => invoke<HostServiceStatusDto>("get_host_service_status"),
+  installHostService: () => invoke<HostServiceStatusDto>("install_host_service"),
+  uninstallHostService: () => invoke<HostServiceStatusDto>("uninstall_host_service"),
+  startHostService: () => invoke<HostServiceStatusDto>("start_host_service"),
+  stopHostService: () => invoke<HostServiceStatusDto>("stop_host_service"),
+  restartHostService: () => invoke<HostServiceStatusDto>("restart_host_service"),
   getLocalInfo: () => invoke<LocalInfoDto>("get_local_info"),
   getPermissions: () => invoke<PermissionReport>("get_permissions"),
   recheckPermissions: () => invoke<PermissionReport>("recheck_permissions"),
@@ -480,6 +515,17 @@ export async function onCoreEvent(handler: (event: CoreEvent) => void): Promise<
   });
 }
 
+export async function onHostDaemonState(
+  handler: (status: HostServiceStatusDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<HostServiceStatusDto>(HOST_DAEMON_STATE_TOPIC, (ev) => {
+    handler(ev.payload);
+  });
+}
+
 export type NativeDragDropEvent =
   | { type: "enter" | "over"; paths?: string[] }
   | { type: "drop"; paths: string[] }
@@ -539,6 +585,19 @@ export function formatOsName(os: OsKind): string {
       return "Windows";
     case "Linux":
       return "Linux";
+  }
+}
+
+export function formatServiceMechanism(mechanism: ServiceMechanism): string {
+  switch (mechanism) {
+    case "MacOsLaunchAgent":
+      return "macOS LaunchAgent";
+    case "WindowsRegistryRun":
+      return "Windows 登录自启";
+    case "LinuxSystemdUser":
+      return "Linux systemd --user";
+    case "LinuxXdgAutostart":
+      return "Linux XDG 自启";
   }
 }
 

@@ -1,29 +1,55 @@
 import { useEffect, useState } from "react";
 import {
   type AppPreferences,
+  type HostServiceStatusDto,
   type LocalInfoDto,
   type PermissionReport,
   type QualityMode,
   type ResolutionPreset,
   type TargetFps,
+  formatServiceMechanism,
   tauriApi,
 } from "../lib/tauriApi";
-import { CheckIcon, FolderIcon, PlusIcon, TrashIcon } from "./Icons";
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  FolderIcon,
+  PlusIcon,
+  PowerIcon,
+  RefreshIcon,
+  TrashIcon,
+} from "./Icons";
 
 interface PreferencesViewProps {
   prefs: AppPreferences | null;
   localInfo: LocalInfoDto | null;
   permissions: PermissionReport | null;
+  hostService: HostServiceStatusDto | null;
+  hostServiceBusy?: boolean;
+  hostServiceError?: string | null;
   onUpdatePreferences: (next: AppPreferences) => Promise<void>;
   onToggleAccepting: (accepting: boolean) => Promise<void>;
+  onInstallHostService: () => Promise<void>;
+  onUninstallHostService: () => Promise<void>;
+  onStartHostService: () => Promise<void>;
+  onStopHostService: () => Promise<void>;
+  onRestartHostService: () => Promise<void>;
 }
 
 export function PreferencesView({
   prefs,
   localInfo,
   permissions,
+  hostService,
+  hostServiceBusy = false,
+  hostServiceError = null,
   onUpdatePreferences,
   onToggleAccepting,
+  onInstallHostService,
+  onUninstallHostService,
+  onStartHostService,
+  onStopHostService,
+  onRestartHostService,
 }: PreferencesViewProps) {
   const [draft, setDraft] = useState<AppPreferences | null>(prefs);
   const [quicPortText, setQuicPortText] = useState<string>(
@@ -130,7 +156,21 @@ export function PreferencesView({
     });
   };
 
-  const hostDisabled = Boolean(permissions?.wayland_host_blocked) || !localInfo?.host_active;
+  const runServiceAction = async (action: () => Promise<void>) => {
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const daemonStopped = hostService !== null && !hostService.daemon_connected;
+  const hostDisabled =
+    daemonStopped || Boolean(permissions?.wayland_host_blocked) || !localInfo?.host_active;
+  const serviceControlsDisabled =
+    !hostService || !hostService.hostd_binary_found || hostServiceBusy;
+  const displayedError = error ?? hostServiceError;
 
   return (
     <div className="flex h-full flex-col overflow-y-auto px-6 py-5">
@@ -140,7 +180,7 @@ export function PreferencesView({
             偏好设置
           </h1>
           <p className="mt-0.5 text-[12.5px] text-[var(--sl-text-secondary)]">
-            帧率、画质、共享目录白名单与外设行为修改后即时生效
+            常驻监听服务、帧率画质、共享目录白名单与外设行为统一在此管理
           </p>
         </div>
         {savedToast && (
@@ -151,7 +191,7 @@ export function PreferencesView({
         )}
       </div>
 
-      {error && (
+      {displayedError && (
         <div
           className="mb-4 rounded-[12px] border px-3.5 py-2.5 text-[12.5px]"
           style={{
@@ -160,11 +200,173 @@ export function PreferencesView({
             color: "var(--sl-red)",
           }}
         >
-          {error}
+          {displayedError}
         </div>
       )}
 
       <div className="flex flex-col gap-5 pb-6">
+        {/* Section 0: Resident Host Daemon Service */}
+        <section>
+          <h2 className="mb-2 px-1 text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--sl-text-secondary)]">
+            常驻监听服务（Host Daemon）
+          </h2>
+          <div className="sl-card divide-y divide-[var(--sl-border)]">
+            {/* Row 1: Runtime status, binary path & controls */}
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13.5px] font-medium text-[var(--sl-text-primary)]">
+                    服务状态
+                  </span>
+                  {hostService === null ? (
+                    <span className="sl-pill sl-pill-neutral">正在检测…</span>
+                  ) : hostService.daemon_connected ? (
+                    <span className="sl-pill sl-pill-green tabular-nums">
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: "var(--sl-green)" }}
+                      />
+                      <span>
+                        {hostService.daemon_pid !== null
+                          ? `运行中 · PID ${hostService.daemon_pid}`
+                          : "运行中"}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="sl-pill sl-pill-neutral">
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: "var(--sl-text-tertiary)" }}
+                      />
+                      <span>未运行</span>
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 text-[12px] text-[var(--sl-text-secondary)]">
+                  {hostService
+                    ? formatServiceMechanism(hostService.service_mechanism)
+                    : "正在获取系统登录自启机制…"}
+                </div>
+                {hostService?.hostd_binary_path ? (
+                  <div
+                    className="sl-mono sl-selectable mt-1 truncate text-[11.5px] text-[var(--sl-text-tertiary)]"
+                    title={hostService.hostd_binary_path}
+                  >
+                    {hostService.hostd_binary_path}
+                  </div>
+                ) : hostService && !hostService.hostd_binary_found ? (
+                  <div className="mt-1 text-[11.5px] text-[var(--sl-orange)]">
+                    未检测到同目录 screenlink-hostd 可执行文件，请检查应用打包或安装目录。
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {hostService?.daemon_connected ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={serviceControlsDisabled}
+                      onClick={() => void runServiceAction(onRestartHostService)}
+                      className="sl-btn sl-btn-secondary sl-btn-sm"
+                    >
+                      <RefreshIcon size={13} />
+                      <span>重启服务</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={serviceControlsDisabled}
+                      onClick={() => void runServiceAction(onStopHostService)}
+                      className="sl-btn sl-btn-danger-soft sl-btn-sm"
+                    >
+                      <PowerIcon size={13} />
+                      <span>停止服务</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={serviceControlsDisabled}
+                    onClick={() => void runServiceAction(onStartHostService)}
+                    className="sl-btn sl-btn-primary sl-btn-sm"
+                  >
+                    <PowerIcon size={13} />
+                    <span>{hostServiceBusy ? "处理中…" : "启动服务"}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Conditional inline warning on registered autostart path mismatch */}
+            {hostService?.path_mismatch && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                style={{ background: "var(--sl-orange-soft)" }}
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <AlertTriangleIcon
+                    size={15}
+                    className="mt-0.5 shrink-0"
+                    style={{ color: "var(--sl-orange)" }}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] font-medium text-[var(--sl-text-primary)]">
+                      自启注册路径与当前应用路径不一致
+                    </div>
+                    <div className="sl-selectable mt-0.5 break-all text-[11.5px] text-[var(--sl-text-secondary)]">
+                      当前系统自启指向：{hostService.registered_binary_path ?? "未知路径"}
+                      ；建议重新注册以同步至当前版本。
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={serviceControlsDisabled}
+                  onClick={() => void runServiceAction(onInstallHostService)}
+                  className="sl-btn sl-btn-secondary sl-btn-sm shrink-0"
+                >
+                  重新注册自启路径
+                </button>
+              </div>
+            )}
+
+            {/* Row 2: Login Autostart Toggle */}
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div>
+                <div className="text-[13.5px] font-medium text-[var(--sl-text-primary)]">
+                  登录时自动启动监听服务
+                </div>
+                <div className="text-[12px] text-[var(--sl-text-secondary)]">
+                  {hostService
+                    ? `通过 ${formatServiceMechanism(hostService.service_mechanism)} 在登录桌面后自动常驻运行`
+                    : "在当前用户登录会话中自动启动后台被控监听"}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="登录时自动启动监听服务"
+                aria-checked={Boolean(hostService?.autostart_installed)}
+                data-checked={Boolean(hostService?.autostart_installed)}
+                disabled={serviceControlsDisabled}
+                onClick={() =>
+                  void runServiceAction(
+                    hostService?.autostart_installed
+                      ? onUninstallHostService
+                      : onInstallHostService
+                  )
+                }
+                className="sl-switch"
+              >
+                <span className="sl-switch-thumb" />
+              </button>
+            </div>
+          </div>
+          <p className="mt-2 px-1 text-[11.5px] text-[var(--sl-text-tertiary)]">
+            关闭主窗口仅退出控制端界面，后台监听服务将继续在登录会话中常驻运行。
+          </p>
+        </section>
+
         {/* Section 1: Performance */}
         <section>
           <h2 className="mb-2 px-1 text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--sl-text-secondary)]">
@@ -388,7 +590,7 @@ export function PreferencesView({
                 </button>
               </div>
               <div className="mt-1.5 text-[11.5px] text-[var(--sl-text-tertiary)]">
-                端口有效范围 1024–65535；修改 QUIC 端口将在下次重启 ScreenLink 后生效。
+                端口有效范围 1024–65535；修改 QUIC 端口后点击上方「重启服务」即可生效。
               </div>
             </div>
           </div>
@@ -485,9 +687,11 @@ export function PreferencesView({
                   允许本机接受远程连接
                 </div>
                 <div className="text-[12px] text-[var(--sl-text-secondary)]">
-                  {permissions?.wayland_host_blocked
-                    ? "当前 Wayland 会话仅支持作为控制端"
-                    : "关闭后本机仍可主动连接控制局域网内的其他主机"}
+                  {daemonStopped
+                    ? "请先在上方启动常驻监听服务后再开启接受远程连接"
+                    : permissions?.wayland_host_blocked
+                      ? "当前 Wayland 会话仅支持作为控制端"
+                      : "关闭后本机仍可主动连接控制局域网内的其他主机"}
                 </div>
               </div>
               <button

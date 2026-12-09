@@ -68,10 +68,13 @@ jobs:
         run: pnpm --dir apps/desktop build
 
       - name: Run Rust workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Run Clippy lints across workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build standalone host daemon binary
+        run: cargo build --locked -p screenlink-hostd
 
       - name: Build Tauri desktop application binary
-        run: cargo build -p screenlink-desktop
+        run: cargo build --locked -p screenlink-desktop
