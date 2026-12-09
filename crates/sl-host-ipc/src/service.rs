@@ -1336,17 +1336,20 @@ mod platform {
 mod platform {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
     use tracing::warn;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS,
+    };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
     use super::{
@@ -1593,28 +1596,70 @@ mod platform {
         Ok(mgr.status().await)
     }
 
+    /// Spawns `bin run [--config-dir <dir>]` detached with `bInheritHandles = FALSE` so the
+    /// long-lived daemon never inherits the caller's redirected stdout/stderr pipes (which would
+    /// otherwise cause `screenlink-hostd service start --json | ...` or `subprocess.run` to hang
+    /// waiting for EOF) or any other inheritable parent handles.
+    fn spawn_detached_no_inherit(
+        bin: &Path,
+        custom_config_dir: Option<&Path>,
+    ) -> Result<(), HostIpcError> {
+        let app_w: Vec<u16> = bin
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let command_line = format_windows_run_command(bin, custom_config_dir);
+        let mut cmd_w = encode_wide_nul(&command_line);
+
+        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // SAFETY: `app_w` is NUL-terminated UTF-16, `cmd_w` is a mutable NUL-terminated UTF-16
+        // buffer as required by CreateProcessW, `bInheritHandles` is 0 (FALSE), and `startup` /
+        // `proc_info` are valid structs alive for the duration of the call.
+        let ok = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_NO_WINDOW | DETACHED_PROCESS,
+                null(),
+                null(),
+                &startup,
+                &mut proc_info,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(HostIpcError::Service(format!(
+                "failed to spawn host daemon {}: {err}",
+                bin.display()
+            )));
+        }
+
+        // SAFETY: `CreateProcessW` succeeded and returned valid handles we own and close once.
+        unsafe {
+            if !proc_info.hThread.is_null() {
+                CloseHandle(proc_info.hThread);
+            }
+            if !proc_info.hProcess.is_null() {
+                CloseHandle(proc_info.hProcess);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
         if mgr.wait_for_start_precondition().await? {
             return Ok(mgr.status().await);
         }
 
         let bin = mgr.require_expected_binary()?;
-        let mut cmd = Command::new(bin);
-        cmd.arg("run");
-        if let Some(dir) = mgr.effective_custom_config_dir() {
-            cmd.arg("--config-dir").arg(dir);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-
-        cmd.spawn().map_err(|err| {
-            HostIpcError::Service(format!(
-                "failed to spawn host daemon {}: {err}",
-                bin.display()
-            ))
-        })?;
+        spawn_detached_no_inherit(bin, mgr.effective_custom_config_dir())?;
 
         mgr.wait_for_daemon_ready().await?;
         Ok(mgr.status().await)

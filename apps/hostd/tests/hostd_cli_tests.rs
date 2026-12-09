@@ -404,3 +404,86 @@ fn hostd_help_version_stopped_status_and_invalid_args() {
         .contains("not running"));
 }
 
+#[test]
+fn hostd_service_start_restart_stop_do_not_hang_redirected_stdout() {
+    struct ServiceStopGuard(std::path::PathBuf);
+    impl Drop for ServiceStopGuard {
+        fn drop(&mut self) {
+            let mut cmd = hostd_cmd();
+            cmd.arg("service")
+                .arg("stop")
+                .arg("--config-dir")
+                .arg(&self.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = cmd.status();
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    prepare_isolated_config_dir(dir.path());
+    let _guard = ServiceStopGuard(dir.path().to_path_buf());
+
+    let mut start_cmd = hostd_cmd();
+    start_cmd
+        .arg("service")
+        .arg("start")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let start_out = run_with_timeout(start_cmd, Duration::from_secs(15));
+    assert!(
+        start_out.status.success(),
+        "service start failed: stderr={}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("start JSON");
+    assert_eq!(start_json["daemon_running"], Value::Bool(true));
+    let pid1 = start_json["daemon_pid"]
+        .as_u64()
+        .expect("daemon_pid after start");
+
+    let mut restart_cmd = hostd_cmd();
+    restart_cmd
+        .arg("service")
+        .arg("restart")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let restart_out = run_with_timeout(restart_cmd, Duration::from_secs(15));
+    assert!(
+        restart_out.status.success(),
+        "service restart failed: stderr={}",
+        String::from_utf8_lossy(&restart_out.stderr)
+    );
+    let restart_json: Value = serde_json::from_slice(&restart_out.stdout).expect("restart JSON");
+    assert_eq!(restart_json["daemon_running"], Value::Bool(true));
+    let pid2 = restart_json["daemon_pid"]
+        .as_u64()
+        .expect("daemon_pid after restart");
+    assert_ne!(pid1, pid2, "restart must launch a fresh daemon process");
+
+    let mut stop_cmd = hostd_cmd();
+    stop_cmd
+        .arg("service")
+        .arg("stop")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let stop_out = run_with_timeout(stop_cmd, Duration::from_secs(15));
+    assert!(
+        stop_out.status.success(),
+        "service stop failed: stderr={}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stop_json: Value = serde_json::from_slice(&stop_out.stdout).expect("stop JSON");
+    assert_eq!(stop_json["daemon_running"], Value::Bool(false));
+    assert!(stop_json["daemon_pid"].is_null());
+    assert!(
+        !ipc_metadata_path(dir.path()).exists(),
+        "hostd-ipc.json must be cleaned up after service stop"
+    );
+}
+
+
