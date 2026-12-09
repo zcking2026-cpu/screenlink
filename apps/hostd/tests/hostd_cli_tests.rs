@@ -1,0 +1,406 @@
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use sl_core::AppPreferences;
+use sl_host_ipc::paths::ipc_metadata_path;
+use sl_identity::{TrustedPeerRecord, TrustedPeerStore};
+use sl_protocol::{DeviceId, OsKind};
+use tempfile::tempdir;
+
+fn hostd_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_screenlink-hostd")
+}
+
+fn hostd_cmd() -> Command {
+    let mut cmd = Command::new(hostd_bin());
+    cmd.env_remove("SCREENLINK_CONFIG_DIR");
+    cmd.env_remove("SCREENLINK_DESKTOP_BIN");
+    cmd
+}
+
+fn prepare_isolated_config_dir(dir: &Path) {
+    let prefs = AppPreferences::for_test(dir);
+    prefs
+        .save(&dir.join("preferences.json"))
+        .expect("write test preferences.json with ephemeral ports");
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("child present").id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.as_mut().expect("child present").try_wait()
+    }
+
+    fn wait_with_timeout(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(status) = self.try_wait().expect("try_wait child") {
+                self.child = None;
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Output {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn screenlink-hostd command");
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().expect("poll command").is_some() {
+            return child.wait_with_output().expect("collect command output");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().expect("collect timed-out output");
+            panic!(
+                "screenlink-hostd command timed out after {timeout:?}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn hostd_smoke_check_exits_zero_and_cleans_up_ipc_metadata() {
+    let dir = tempdir().expect("tempdir");
+    prepare_isolated_config_dir(dir.path());
+
+    let mut cmd = hostd_cmd();
+    cmd.arg("run")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--smoke-check");
+    let out = run_with_timeout(cmd, Duration::from_secs(10));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "smoke check failed (status={:?})\nstdout: {stdout}\nstderr: {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("SCREENLINK_HOSTD_SMOKE_OK"),
+        "expected SCREENLINK_HOSTD_SMOKE_OK in stdout, got: {stdout}"
+    );
+    assert!(
+        !ipc_metadata_path(dir.path()).exists(),
+        "hostd-ipc.json must be cleaned up on exit"
+    );
+}
+
+#[test]
+fn hostd_lifecycle_status_set_accepting_duplicate_lock_and_stop() {
+    let dir = tempdir().expect("tempdir");
+    prepare_isolated_config_dir(dir.path());
+
+    let mut daemon_cmd = hostd_cmd();
+    daemon_cmd
+        .arg("run")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut daemon = ChildGuard::new(daemon_cmd.spawn().expect("spawn background hostd"));
+    let daemon_pid = daemon.id();
+
+    // Poll until hostd-ipc.json appears (up to 5 s).
+    let meta_path = ipc_metadata_path(dir.path());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !meta_path.is_file() {
+        if let Some(early_status) = daemon.try_wait().expect("poll daemon") {
+            panic!("background hostd exited unexpectedly before ready: {early_status:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {} to appear",
+            meta_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 1. status --json
+    let mut status_cmd = hostd_cmd();
+    status_cmd
+        .arg("status")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let status_out = run_with_timeout(status_cmd, Duration::from_secs(5));
+    assert!(
+        status_out.status.success(),
+        "status --json failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value =
+        serde_json::from_slice(&status_out.stdout).expect("valid status --json output");
+    assert_eq!(status_json["daemon_running"], Value::Bool(true));
+    assert_eq!(status_json["pid"].as_u64(), Some(daemon_pid as u64));
+    assert!(
+        status_json["short_code"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected non-empty short_code in status JSON: {status_json}"
+    );
+    assert!(
+        status_json["autostart_installed"].is_boolean(),
+        "expected boolean autostart_installed in status JSON: {status_json}"
+    );
+    assert!(
+        status_json["service_mechanism"].is_string(),
+        "expected string service_mechanism in status JSON: {status_json}"
+    );
+    let host_active = status_json["host_active"].as_bool().unwrap_or(false);
+
+    // 2. Duplicate daemon invocation fails promptly due to hostd.lock.
+    let mut dup_cmd = hostd_cmd();
+    dup_cmd.arg("run").arg("--config-dir").arg(dir.path());
+    let dup_out = run_with_timeout(dup_cmd, Duration::from_secs(5));
+    assert!(
+        !dup_out.status.success(),
+        "second daemon instance must exit non-zero"
+    );
+    let dup_stderr = String::from_utf8_lossy(&dup_out.stderr).to_ascii_lowercase();
+    assert!(
+        dup_stderr.contains("already running"),
+        "expected clear already-running message, got: {dup_stderr}"
+    );
+
+    // 3. trust list --json -> []
+    let mut trust_cmd = hostd_cmd();
+    trust_cmd
+        .arg("trust")
+        .arg("list")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let trust_out = run_with_timeout(trust_cmd, Duration::from_secs(5));
+    assert!(
+        trust_out.status.success(),
+        "trust list failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+    let trust_json: Value = serde_json::from_slice(&trust_out.stdout).expect("valid trust JSON");
+    assert_eq!(trust_json, serde_json::json!([]));
+
+    // 4. approve list --json -> []
+    let mut approve_cmd = hostd_cmd();
+    approve_cmd
+        .arg("approve")
+        .arg("list")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let approve_out = run_with_timeout(approve_cmd, Duration::from_secs(5));
+    assert!(
+        approve_out.status.success(),
+        "approve list failed: {}",
+        String::from_utf8_lossy(&approve_out.stderr)
+    );
+    let approve_json: Value =
+        serde_json::from_slice(&approve_out.stdout).expect("valid approve JSON");
+    assert_eq!(approve_json, serde_json::json!([]));
+
+    // 5. set-accepting off
+    let mut set_off_cmd = hostd_cmd();
+    set_off_cmd
+        .arg("set-accepting")
+        .arg("off")
+        .arg("--config-dir")
+        .arg(dir.path());
+    let set_off_out = run_with_timeout(set_off_cmd, Duration::from_secs(5));
+    if host_active {
+        assert!(
+            set_off_out.status.success(),
+            "set-accepting off failed when host_active=true: {}",
+            String::from_utf8_lossy(&set_off_out.stderr)
+        );
+
+        let mut status2_cmd = hostd_cmd();
+        status2_cmd
+            .arg("status")
+            .arg("--config-dir")
+            .arg(dir.path())
+            .arg("--json");
+        let status2_out = run_with_timeout(status2_cmd, Duration::from_secs(5));
+        assert!(status2_out.status.success());
+        let status2_json: Value =
+            serde_json::from_slice(&status2_out.stdout).expect("valid status JSON after toggle");
+        assert_eq!(status2_json["accepting_connections"], Value::Bool(false));
+    } else {
+        assert!(
+            !set_off_out.status.success(),
+            "set-accepting off must exit non-zero when host_active=false"
+        );
+        assert!(
+            daemon.try_wait().expect("poll daemon").is_none(),
+            "daemon must remain running after permission-gated set-accepting error"
+        );
+    }
+
+    // 6. stop -> daemon exits cleanly with code 0 within 3 s and hostd-ipc.json is deleted.
+    let mut stop_cmd = hostd_cmd();
+    stop_cmd.arg("stop").arg("--config-dir").arg(dir.path());
+    let stop_out = run_with_timeout(stop_cmd, Duration::from_secs(5));
+    assert!(
+        stop_out.status.success(),
+        "stop command failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+
+    let exit_status = daemon
+        .wait_with_timeout(Duration::from_secs(3))
+        .expect("daemon must exit within 3 s after stop");
+    assert!(
+        exit_status.success(),
+        "daemon must exit with code 0, got: {exit_status:?}"
+    );
+    assert!(
+        !meta_path.exists(),
+        "hostd-ipc.json must be deleted after daemon shutdown"
+    );
+}
+
+#[test]
+fn hostd_trust_list_and_revoke_work_offline_when_daemon_stopped() {
+    let dir = tempdir().expect("tempdir");
+    prepare_isolated_config_dir(dir.path());
+
+    let peer_id = DeviceId::from_bytes([0x42; 32]);
+    let mut store = TrustedPeerStore::load(dir.path().join("trusted_peers.json")).unwrap();
+    store
+        .trust(TrustedPeerRecord {
+            device_id: peer_id.clone(),
+            display_name: "Offline Peer".to_string(),
+            os_kind: OsKind::Windows,
+            trusted_at_unix: 1_700_000_000,
+            last_connected_at_unix: 1_700_000_100,
+            last_ip: "192.168.1.99".to_string(),
+        })
+        .unwrap();
+
+    let mut list_cmd = hostd_cmd();
+    list_cmd
+        .arg("trust")
+        .arg("list")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let list_out = run_with_timeout(list_cmd, Duration::from_secs(5));
+    assert!(
+        list_out.status.success(),
+        "offline trust list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let peers: Value = serde_json::from_slice(&list_out.stdout).expect("valid trust JSON");
+    assert_eq!(peers.as_array().map(|a| a.len()), Some(1));
+    assert_eq!(peers[0]["device_id"].as_str(), Some(peer_id.as_str()));
+
+    let mut revoke_cmd = hostd_cmd();
+    revoke_cmd
+        .arg("trust")
+        .arg("revoke")
+        .arg(peer_id.as_str())
+        .arg("--config-dir")
+        .arg(dir.path());
+    let revoke_out = run_with_timeout(revoke_cmd, Duration::from_secs(5));
+    assert!(
+        revoke_out.status.success(),
+        "offline trust revoke failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+
+    let mut list2_cmd = hostd_cmd();
+    list2_cmd
+        .arg("trust")
+        .arg("list")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let list2_out = run_with_timeout(list2_cmd, Duration::from_secs(5));
+    assert!(list2_out.status.success());
+    let peers_after: Value = serde_json::from_slice(&list2_out.stdout).expect("valid trust JSON");
+    assert_eq!(peers_after, serde_json::json!([]));
+}
+
+#[test]
+fn hostd_help_version_stopped_status_and_invalid_args() {
+    let dir = tempdir().expect("tempdir");
+
+    let mut help_cmd = hostd_cmd();
+    help_cmd.arg("--help");
+    let help_out = run_with_timeout(help_cmd, Duration::from_secs(5));
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_text.contains("screenlink-hostd"));
+    assert!(help_text.contains("set-accepting"));
+
+    let mut ver_cmd = hostd_cmd();
+    ver_cmd.arg("--version");
+    let ver_out = run_with_timeout(ver_cmd, Duration::from_secs(5));
+    assert!(ver_out.status.success());
+    assert!(String::from_utf8_lossy(&ver_out.stdout).starts_with("screenlink-hostd "));
+
+    let mut bad_cmd = hostd_cmd();
+    bad_cmd.arg("--not-a-valid-flag");
+    let bad_out = run_with_timeout(bad_cmd, Duration::from_secs(5));
+    assert!(!bad_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("unknown option"));
+
+    // status --json on an isolated stopped config dir reports daemon_running=false cleanly.
+    let mut status_cmd = hostd_cmd();
+    status_cmd
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("status")
+        .arg("--json");
+    let status_out = run_with_timeout(status_cmd, Duration::from_secs(5));
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("valid JSON");
+    assert_eq!(status_json["daemon_running"], Value::Bool(false));
+    assert!(status_json["pid"].is_null());
+
+    // approve list requires a running daemon.
+    let mut approve_cmd = hostd_cmd();
+    approve_cmd
+        .arg("approve")
+        .arg("list")
+        .arg("--config-dir")
+        .arg(dir.path());
+    let approve_out = run_with_timeout(approve_cmd, Duration::from_secs(5));
+    assert!(!approve_out.status.success());
+    assert!(String::from_utf8_lossy(&approve_out.stderr)
+        .to_ascii_lowercase()
+        .contains("not running"));
+}
+

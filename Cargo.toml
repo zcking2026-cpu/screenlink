@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/*",
     "apps/desktop/src-tauri",
+    "apps/hostd",
 ]
 
 [workspace.package]
