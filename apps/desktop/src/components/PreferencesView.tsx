@@ -58,8 +58,8 @@ export function PreferencesView({
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const savingRef = useRef(false);
   const latestPrefsRef = useRef<AppPreferences | null>(prefs ?? draft);
-  latestPrefsRef.current = prefs ?? draft;
 
   useEffect(() => {
     if (prefs) {
@@ -78,6 +78,8 @@ export function PreferencesView({
   }
 
   const persist = async (next: AppPreferences) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     const previous = latestPrefsRef.current ?? draft;
     setDraft(next);
     setQuicPortText(String(next.quic_port));
@@ -85,6 +87,7 @@ export function PreferencesView({
     setError(null);
     try {
       await onUpdatePreferences(next);
+      latestPrefsRef.current = next;
       setSavedToast(true);
       window.setTimeout(() => setSavedToast(false), 1400);
     } catch (err) {
@@ -100,14 +103,16 @@ export function PreferencesView({
       }
       setError(String(err));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const handleAddAllowedRoot = async () => {
+    if (savingRef.current) return;
     try {
       const picked = await tauriApi.pickDirectory("选择要共享的根目录");
-      if (!picked) return;
+      if (!picked || savingRef.current) return;
       const base = latestPrefsRef.current ?? draft;
       if (base.allowed_roots.includes(picked)) return;
       await persist({
@@ -120,6 +125,7 @@ export function PreferencesView({
   };
 
   const handleRemoveAllowedRoot = async (root: string) => {
+    if (savingRef.current) return;
     const base = latestPrefsRef.current ?? draft;
     if (base.allowed_roots.length <= 1) {
       setError("至少需保留一个共享根目录。");
@@ -132,9 +138,10 @@ export function PreferencesView({
   };
 
   const handlePickReceiveDir = async () => {
+    if (savingRef.current) return;
     try {
       const picked = await tauriApi.pickDirectory("选择默认文件接收目录");
-      if (!picked) return;
+      if (!picked || savingRef.current) return;
       const base = latestPrefsRef.current ?? draft;
       await persist({
         ...base,
@@ -508,6 +515,7 @@ export function PreferencesView({
                 </div>
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => void handleAddAllowedRoot()}
                   className="sl-btn sl-btn-secondary sl-btn-sm shrink-0"
                 >
@@ -529,8 +537,9 @@ export function PreferencesView({
                     </div>
                     <button
                       type="button"
+                      disabled={saving}
                       onClick={() => void handleRemoveAllowedRoot(root)}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--sl-text-tertiary)] hover:bg-[var(--sl-red-soft)] hover:text-[var(--sl-red)]"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--sl-text-tertiary)] hover:bg-[var(--sl-red-soft)] hover:text-[var(--sl-red)] disabled:cursor-not-allowed disabled:opacity-40"
                       title="移除此共享目录"
                     >
                       <TrashIcon size={13} />
@@ -552,6 +561,7 @@ export function PreferencesView({
               </div>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => void handlePickReceiveDir()}
                 className="sl-btn sl-btn-secondary sl-btn-sm shrink-0"
               >

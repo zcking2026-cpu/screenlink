@@ -1197,4 +1197,87 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(savedPrefsPayloads[1].receive_dir).toBe("/shared/new-rx");
     expect(savedPrefsPayloads[1].quic_port).toBe(29444);
   });
+
+  it("preferences_view_blocks_overlapping_sharing_root_removals_while_save_is_pending", async () => {
+    const initialPrefs: AppPreferences = {
+      ...basePrefs,
+      allowed_roots: ["/root/one", "/root/two", "/root/three"],
+    };
+    const submitted: AppPreferences[] = [];
+    let resolveFirstSave!: () => void;
+    const firstSavePromise = new Promise<void>((res) => {
+      resolveFirstSave = res;
+    });
+
+    const onUpdatePreferences = vi.fn(async (next: AppPreferences) => {
+      submitted.push(next);
+      if (submitted.length === 1) {
+        await firstSavePromise;
+      }
+    });
+
+    const { container } = mount(
+      <PreferencesView
+        prefs={initialPrefs}
+        localInfo={baseLocalInfo}
+        permissions={okPermissions}
+        hostService={{
+          daemon_connected: true,
+          daemon_pid: 5151,
+          autostart_installed: false,
+          path_mismatch: false,
+          hostd_binary_found: true,
+          hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+          registered_binary_path: null,
+          service_mechanism: "LinuxSystemdUser",
+          pending_approvals: [],
+          active_incoming: null,
+          preferences: initialPrefs,
+        }}
+        onUpdatePreferences={onUpdatePreferences}
+        onToggleAccepting={vi.fn(async () => {})}
+        onInstallHostService={vi.fn(async () => {})}
+        onUninstallHostService={vi.fn(async () => {})}
+        onStartHostService={vi.fn(async () => {})}
+        onStopHostService={vi.fn(async () => {})}
+        onRestartHostService={vi.fn(async () => {})}
+      />
+    );
+
+    const removeButtons = () =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button[title="移除此共享目录"]'));
+    expect(removeButtons()).toHaveLength(3);
+
+    // Click remove on "/root/one" — save stays pending
+    await act(async () => {
+      removeButtons()[0].click();
+    });
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0].allowed_roots).toEqual(["/root/two", "/root/three"]);
+
+    // While first save is pending, remaining remove buttons are disabled and cannot restore "/root/one"
+    const remainingRemoveButtons = removeButtons();
+    expect(remainingRemoveButtons).toHaveLength(2);
+    for (const btn of remainingRemoveButtons) {
+      expect(btn.disabled).toBe(true);
+    }
+    await act(async () => {
+      remainingRemoveButtons[0].click();
+    });
+    expect(submitted).toHaveLength(1);
+
+    // Complete first save, then remove "/root/two" — must build on the resulting allowlist without restoring "/root/one"
+    await act(async () => {
+      resolveFirstSave();
+    });
+    await flushAsync();
+
+    await act(async () => {
+      removeButtons()[0].click();
+    });
+    await flushAsync();
+
+    expect(submitted).toHaveLength(2);
+    expect(submitted[1].allowed_roots).toEqual(["/root/three"]);
+  });
 });
