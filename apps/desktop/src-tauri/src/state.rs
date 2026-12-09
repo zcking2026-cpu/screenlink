@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -63,11 +63,48 @@ pub struct HostServiceStatusDto {
     pub active_incoming: Option<ActiveIncomingSessionInfo>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedServiceMeta {
+    mechanism: ServiceMechanism,
+    autostart_installed: bool,
+    registered_binary_path: Option<PathBuf>,
+    expected_binary_path: Option<PathBuf>,
+    path_mismatch: bool,
+}
+
+impl From<&ServiceStatus> for CachedServiceMeta {
+    fn from(svc: &ServiceStatus) -> Self {
+        Self {
+            mechanism: svc.mechanism,
+            autostart_installed: svc.autostart_installed,
+            registered_binary_path: svc.registered_binary_path.clone(),
+            expected_binary_path: svc.expected_binary_path.clone(),
+            path_mismatch: svc.path_mismatch,
+        }
+    }
+}
+
+fn default_service_mechanism() -> ServiceMechanism {
+    #[cfg(target_os = "macos")]
+    {
+        ServiceMechanism::MacOsLaunchAgent
+    }
+    #[cfg(windows)]
+    {
+        ServiceMechanism::WindowsRegistryRun
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        ServiceMechanism::LinuxSystemdUser
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct CachedHostState {
     daemon_connected: bool,
     daemon_pid: Option<u32>,
     snapshot: Option<HostDaemonSnapshot>,
+    service_meta: Option<CachedServiceMeta>,
 }
 
 /// Complete per-session UI snapshot returned by `get_session_snapshot` so newly mounted
@@ -152,6 +189,7 @@ pub struct AppState {
     pub ws_bridge: Arc<WsBridgeServer>,
     sessions: Arc<Mutex<HashMap<String, TrackedSession>>>,
     host_cache: Arc<Mutex<CachedHostState>>,
+    service_meta_refreshing: AtomicBool,
     shutdown_once: AtomicBool,
 }
 
@@ -176,6 +214,7 @@ impl AppState {
             ws_bridge,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             host_cache: Arc::new(Mutex::new(CachedHostState::default())),
+            service_meta_refreshing: AtomicBool::new(false),
             shutdown_once: AtomicBool::new(false),
         }
     }
@@ -549,46 +588,112 @@ impl AppState {
         }
     }
 
-    /// Merge a queried [`ServiceStatus`] with live cached daemon state into [`HostServiceStatusDto`].
-    pub fn build_host_service_status_from(&self, svc: ServiceStatus) -> HostServiceStatusDto {
+    fn assemble_host_service_status(&self, cache: &CachedHostState) -> HostServiceStatusDto {
+        let (
+            service_mechanism,
+            autostart_installed,
+            registered_binary_path,
+            expected_binary_path,
+            path_mismatch,
+        ) = match cache.service_meta {
+            Some(ref meta) => (
+                meta.mechanism,
+                meta.autostart_installed,
+                meta.registered_binary_path.clone(),
+                meta.expected_binary_path.clone(),
+                meta.path_mismatch,
+            ),
+            None => (
+                default_service_mechanism(),
+                false,
+                None,
+                self.service_manager
+                    .expected_binary_path()
+                    .map(Path::to_path_buf),
+                false,
+            ),
+        };
+
+        let hostd_binary_found = expected_binary_path.as_deref().is_some_and(|p| p.is_file());
+        let hostd_binary_path = expected_binary_path.map(|p| p.to_string_lossy().into_owned());
+        let registered_binary_path =
+            registered_binary_path.map(|p| p.to_string_lossy().into_owned());
+        let (daemon_pid, pending_approvals, active_incoming) = if cache.daemon_connected {
+            let (approvals, incoming) = match cache.snapshot {
+                Some(ref snap) => (snap.pending_approvals.clone(), snap.active_incoming.clone()),
+                None => (Vec::new(), None),
+            };
+            (cache.daemon_pid, approvals, incoming)
+        } else {
+            (None, Vec::new(), None)
+        };
+
+        HostServiceStatusDto {
+            daemon_connected: cache.daemon_connected,
+            daemon_pid,
+            autostart_installed,
+            path_mismatch,
+            hostd_binary_found,
+            hostd_binary_path,
+            registered_binary_path,
+            service_mechanism,
+            pending_approvals,
+            active_incoming,
+        }
+    }
+
+    /// Fast synchronous builder combining cached autostart/binary metadata with live IPC state.
+    /// Never probes IPC or invokes platform service tools, preventing head-of-line blocking in
+    /// the `host_ipc_rx` notification forwarder.
+    pub fn build_cached_host_service_status(&self) -> HostServiceStatusDto {
         let cache = self
             .host_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let hostd_binary_found = svc
-            .expected_binary_path
-            .as_deref()
-            .is_some_and(|p| p.is_file());
-        let hostd_binary_path = svc
-            .expected_binary_path
-            .map(|p| p.to_string_lossy().into_owned());
-        let registered_binary_path = svc
-            .registered_binary_path
-            .map(|p| p.to_string_lossy().into_owned());
-        let (pending_approvals, active_incoming) = match cache.snapshot {
-            Some(ref snap) if cache.daemon_connected => {
-                (snap.pending_approvals.clone(), snap.active_incoming.clone())
-            }
-            _ => (Vec::new(), None),
-        };
+        self.assemble_host_service_status(&cache)
+    }
 
-        HostServiceStatusDto {
-            daemon_connected: cache.daemon_connected,
-            daemon_pid: if cache.daemon_connected {
-                cache.daemon_pid.or(svc.daemon_pid)
-            } else {
-                svc.daemon_pid
-            },
-            autostart_installed: svc.autostart_installed,
-            path_mismatch: svc.path_mismatch,
-            hostd_binary_found,
-            hostd_binary_path,
-            registered_binary_path,
-            service_mechanism: svc.mechanism,
-            pending_approvals,
-            active_incoming,
+    /// Update cached autostart/binary metadata from a queried [`ServiceStatus`] and merge with
+    /// live daemon state into [`HostServiceStatusDto`].
+    pub fn build_host_service_status_from(&self, svc: ServiceStatus) -> HostServiceStatusDto {
+        let meta = CachedServiceMeta::from(&svc);
+        let cache = {
+            let mut guard = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.service_meta = Some(meta);
+            guard.clone()
+        };
+        self.assemble_host_service_status(&cache)
+    }
+
+    /// Refresh cached autostart/binary metadata via `ServiceManager::status()` off the hot path.
+    /// Returns `Some(dto)` if the cached metadata changed (or was previously uninitialized), or
+    /// `None` if a refresh is already in flight or the metadata is unchanged.
+    pub async fn refresh_service_metadata(&self) -> Option<HostServiceStatusDto> {
+        if self
+            .service_meta_refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
         }
+        struct RefreshGuard<'a>(&'a AtomicBool);
+        impl Drop for RefreshGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = RefreshGuard(&self.service_meta_refreshing);
+
+        let svc = self.service_manager.status().await;
+        let next_meta = CachedServiceMeta::from(&svc);
+        let (changed, cache) = {
+            let mut guard = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = guard.service_meta.as_ref() != Some(&next_meta);
+            guard.service_meta = Some(next_meta);
+            (changed, guard.clone())
+        };
+        changed.then(|| self.assemble_host_service_status(&cache))
     }
 
     pub async fn build_host_service_status(&self) -> HostServiceStatusDto {
@@ -1511,5 +1616,133 @@ mod tests {
         state.shutdown().await;
         ipc_server.shutdown().await;
         host_runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_cached_host_service_status_tracks_live_state_and_clears_pid_on_disconnect(
+    ) {
+        let dir = tempdir().expect("create tempdir");
+        let fake_bin = dir.path().join("screenlink-hostd");
+        std::fs::write(&fake_bin, b"stub").expect("write stub hostd binary");
+
+        let prefs = AppPreferences::for_test(dir.path());
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), prefs.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let local_device = controller.local_device_info();
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), Some(fake_bin.clone()));
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        // Seed cached autostart metadata while disconnected with a non-None `svc.daemon_pid`:
+        // `daemon_pid` MUST stay strictly `None` when `!daemon_connected` (never leak stale PID).
+        let seeded = state.build_host_service_status_from(ServiceStatus {
+            mechanism: ServiceMechanism::MacOsLaunchAgent,
+            autostart_installed: true,
+            registered_binary_path: Some(fake_bin.clone()),
+            expected_binary_path: Some(fake_bin.clone()),
+            path_mismatch: false,
+            daemon_running: true,
+            daemon_pid: Some(99_999),
+        });
+        assert!(!seeded.daemon_connected);
+        assert_eq!(seeded.daemon_pid, None);
+        assert!(seeded.autostart_installed);
+        assert!(seeded.hostd_binary_found);
+        assert_eq!(seeded.service_mechanism, ServiceMechanism::MacOsLaunchAgent);
+
+        // Connect notification updates live daemon_connected & daemon_pid synchronously without
+        // needing an IPC probe, preserving cached autostart metadata.
+        let snap = HostDaemonSnapshot {
+            local_info: local_device,
+            permissions: granted_permissions(),
+            preferences: prefs,
+            port_fallback: None,
+            last_elevation_notice: None,
+            active_incoming: None,
+            pending_approvals: Vec::new(),
+            trusted_peers: Vec::new(),
+        };
+        let _ = state.apply_host_notification(&HostClientNotification::Connected {
+            daemon_pid: 4242,
+            binary_version: "0.1.0".to_string(),
+            snapshot: Box::new(snap),
+        });
+        let connected_dto = state.build_cached_host_service_status();
+        assert!(connected_dto.daemon_connected);
+        assert_eq!(connected_dto.daemon_pid, Some(4242));
+        assert!(connected_dto.autostart_installed);
+        assert!(connected_dto.hostd_binary_found);
+        assert!(connected_dto.pending_approvals.is_empty());
+        assert!(connected_dto.active_incoming.is_none());
+
+        // Live approval & incoming session lifecycle events reflect immediately via cached builder.
+        let peer_id = DeviceId::from_bytes([0xCD; 32]);
+        let req = HostApprovalRequest {
+            request_id: 77,
+            device_id: peer_id.clone(),
+            short_code: peer_id.short_code(),
+            display_name: "Fast Peer".to_string(),
+            os_kind: OsKind::Windows,
+            remote_ip: "127.0.0.1".to_string(),
+            expires_in_secs: 60,
+            is_trusted_peer: false,
+            has_active_session: false,
+        };
+        let _ = state.apply_host_notification(&HostClientNotification::Event(HostIpcEvent::Core(
+            Box::new(CoreEvent::HostApprovalRequested(req.clone())),
+        )));
+        let pending_dto = state.build_cached_host_service_status();
+        assert_eq!(pending_dto.pending_approvals, vec![req]);
+
+        let _ = state.apply_host_notification(&HostClientNotification::Event(HostIpcEvent::Core(
+            Box::new(CoreEvent::HostApprovalResolved { request_id: 77 }),
+        )));
+        let _ = state.apply_host_notification(&HostClientNotification::Event(HostIpcEvent::Core(
+            Box::new(CoreEvent::HostSessionConnected {
+                device_id: peer_id.clone(),
+                display_name: "Fast Peer".to_string(),
+                os_kind: OsKind::Windows,
+                remote_ip: "127.0.0.1".to_string(),
+                trusted: true,
+            }),
+        )));
+        let active_dto = state.build_cached_host_service_status();
+        assert!(active_dto.pending_approvals.is_empty());
+        assert_eq!(
+            active_dto.active_incoming,
+            Some(ActiveIncomingSessionInfo {
+                device_id: peer_id,
+                display_name: "Fast Peer".to_string(),
+                os_kind: OsKind::Windows,
+                remote_ip: "127.0.0.1".to_string(),
+                trusted: true,
+            })
+        );
+
+        // Disconnected clears daemon_connected, daemon_pid, pending_approvals, and active_incoming
+        // synchronously while retaining cached autostart metadata.
+        let _ = state.apply_host_notification(&HostClientNotification::Disconnected);
+        let disconnected_dto = state.build_cached_host_service_status();
+        assert!(!disconnected_dto.daemon_connected);
+        assert_eq!(disconnected_dto.daemon_pid, None);
+        assert!(disconnected_dto.pending_approvals.is_empty());
+        assert!(disconnected_dto.active_incoming.is_none());
+        assert!(disconnected_dto.autostart_installed);
+        assert_eq!(
+            disconnected_dto.service_mechanism,
+            ServiceMechanism::MacOsLaunchAgent
+        );
+
+        state.shutdown().await;
     }
 }

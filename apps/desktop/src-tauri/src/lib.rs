@@ -69,11 +69,18 @@ fn should_emit_host_daemon_state(notif: &HostClientNotification) -> bool {
                 | CoreEvent::HostApprovalResolved { .. }
                 | CoreEvent::HostSessionConnected { .. }
                 | CoreEvent::HostSessionDisconnected { .. }
-                | CoreEvent::HostPortFallback { .. }
-                | CoreEvent::InputElevationRequired { .. }
-                | CoreEvent::PermissionStatusChanged { .. }
         ),
     }
+}
+
+fn spawn_service_metadata_refresh(app_handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Some(st) = app_handle.try_state::<AppState>() {
+            if let Some(dto) = st.refresh_service_metadata().await {
+                let _ = app_handle.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+            }
+        }
+    });
 }
 
 pub fn run() {
@@ -140,6 +147,9 @@ pub fn run() {
             }
             app.manage(state);
 
+            // Populate cached autostart/binary metadata once in the background off the IPC hot path.
+            spawn_service_metadata_refresh(app.handle().clone());
+
             // Controller runtime event forwarder.
             let ctrl_app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -182,7 +192,9 @@ pub fn run() {
                         break;
                     };
 
-                    if matches!(notif, HostClientNotification::Connected { .. }) {
+                    let is_connected_event =
+                        matches!(notif, HostClientNotification::Connected { .. });
+                    if is_connected_event {
                         passive_fallback_deadline = None;
                     }
 
@@ -214,9 +226,13 @@ pub fn run() {
 
                     if emit_daemon_state {
                         if let Some(st) = host_app_handle.try_state::<AppState>() {
-                            let status_dto = st.build_host_service_status().await;
+                            let status_dto = st.build_cached_host_service_status();
                             let _ = host_app_handle.emit(HOST_DAEMON_STATE_TOPIC, &status_dto);
                         }
+                    }
+
+                    if is_connected_event {
+                        spawn_service_metadata_refresh(host_app_handle.clone());
                     }
                 }
             });
@@ -319,4 +335,80 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use sl_core::{CoreEvent, HostApprovalRequest};
+    use sl_host_ipc::client::HostClientNotification;
+    use sl_host_ipc::protocol::HostIpcEvent;
+    use sl_protocol::{DeviceId, OsKind, PermissionReport, SessionCloseReason};
+
+    use super::should_emit_host_daemon_state;
+
+    #[test]
+    fn host_daemon_state_trigger_excludes_unrelated_core_events() {
+        let dummy_id = DeviceId::from_bytes([0x11; 32]);
+
+        // Unrelated/high-frequency events must NOT trigger HOST_DAEMON_STATE_TOPIC emissions.
+        for excluded in [
+            CoreEvent::HostPortFallback {
+                requested: 27890,
+                actual: 45000,
+            },
+            CoreEvent::InputElevationRequired {
+                message: "elevated window".to_string(),
+            },
+            CoreEvent::PermissionStatusChanged {
+                report: PermissionReport {
+                    screen_recording_granted: true,
+                    accessibility_granted: true,
+                    wayland_host_blocked: false,
+                    guidance: None,
+                },
+                host_active: true,
+            },
+            CoreEvent::TrustedPeersChanged(Vec::new()),
+        ] {
+            let notif = HostClientNotification::Event(HostIpcEvent::Core(Box::new(excluded)));
+            assert!(!should_emit_host_daemon_state(&notif));
+        }
+
+        // Lifecycle transitions & approval/session events MUST trigger emissions.
+        assert!(should_emit_host_daemon_state(
+            &HostClientNotification::Disconnected
+        ));
+        for included in [
+            CoreEvent::HostApprovalRequested(HostApprovalRequest {
+                request_id: 1,
+                device_id: dummy_id.clone(),
+                short_code: dummy_id.short_code(),
+                display_name: "Peer".to_string(),
+                os_kind: OsKind::Windows,
+                remote_ip: "127.0.0.1".to_string(),
+                expires_in_secs: 60,
+                is_trusted_peer: false,
+                has_active_session: false,
+            }),
+            CoreEvent::HostApprovalExpired {
+                request_id: 1,
+                device_id: dummy_id.clone(),
+            },
+            CoreEvent::HostApprovalResolved { request_id: 1 },
+            CoreEvent::HostSessionConnected {
+                device_id: dummy_id.clone(),
+                display_name: "Peer".to_string(),
+                os_kind: OsKind::Windows,
+                remote_ip: "127.0.0.1".to_string(),
+                trusted: true,
+            },
+            CoreEvent::HostSessionDisconnected {
+                device_id: dummy_id,
+                reason: SessionCloseReason::UserDisconnected,
+            },
+        ] {
+            let notif = HostClientNotification::Event(HostIpcEvent::Core(Box::new(included)));
+            assert!(should_emit_host_daemon_state(&notif));
+        }
+    }
 }
