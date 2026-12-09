@@ -20,6 +20,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 sl-core = { path = "../../../crates/sl-core" }
+sl-host-ipc = { path = "../../../crates/sl-host-ipc" }
+sl-identity = { path = "../../../crates/sl-identity" }
 sl-protocol = { path = "../../../crates/sl-protocol" }
 
 futures-util = "0.3"
@@ -36,4 +38,8 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+sl-capture = { path = "../../../crates/sl-capture" }
+sl-clipboard = { path = "../../../crates/sl-clipboard" }
+sl-input = { path = "../../../crates/sl-input" }
+tempfile.workspace = true
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }

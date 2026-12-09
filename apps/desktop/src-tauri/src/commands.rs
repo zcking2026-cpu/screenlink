@@ -1,20 +1,26 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sl_core::{
-    AppPreferences, ControllerSession, ControllerSessionState, DiscoveredPeerInfo,
+    AppPreferences, ControllerSession, ControllerSessionState, CoreEvent, DiscoveredPeerInfo,
     HostApprovalDecision, HostConfirmAction, TrustedPeerInfo,
 };
 use sl_protocol::{
     AvcProfileSpec, DeviceId, DirEntry, DownloadKind, HwVideoModeCap, PermissionReport,
     QualityMode, ResolutionPreset, SessionCloseReason, ShortcutId, TargetFps, VideoCodecKind,
 };
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
+};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::state::{AppState, LocalInfoDto, SessionSnapshot};
+use crate::state::{AppState, HostServiceStatusDto, LocalInfoDto, SessionSnapshot};
 use crate::ws_bridge::{BridgeSessionBackend, SessionBridgeInfo};
+use crate::{CORE_EVENT_TOPIC, HOST_DAEMON_STATE_TOPIC};
+
+const SERVICE_RECONNECT_WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConnectSessionResult {
@@ -30,7 +36,7 @@ pub struct RemoteDirListing {
 
 fn require_session(state: &AppState, session_id: &str) -> Result<Arc<ControllerSession>, String> {
     state
-        .runtime
+        .controller
         .get_controller_session(session_id)
         .ok_or_else(|| format!("session not found: {session_id}"))
 }
@@ -64,15 +70,15 @@ async fn attach_session_window(
 
     state.register_session_window(&session, window_label.clone());
 
-    let runtime_for_orphan = Arc::clone(&state.runtime);
+    let controller_for_orphan = Arc::clone(&state.controller);
     let app_for_orphan = app.clone();
     let label_for_orphan = window_label.clone();
     let teardown_cb = Arc::new(move |sid: String, reason: SessionCloseReason| {
-        let rt = Arc::clone(&runtime_for_orphan);
+        let ctrl = Arc::clone(&controller_for_orphan);
         let app_handle = app_for_orphan.clone();
         let win_label = label_for_orphan.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = rt.close_controller_session(&sid, reason).await;
+            let _ = ctrl.close_controller_session(&sid, reason).await;
             if let Some(st) = app_handle.try_state::<AppState>() {
                 st.remove_session_tracking(&sid);
             }
@@ -146,6 +152,110 @@ async fn attach_session_window(
     })
 }
 
+// --- Background Host Service Management Commands ---
+
+#[tauri::command]
+pub async fn get_host_service_status(
+    state: State<'_, AppState>,
+) -> Result<HostServiceStatusDto, String> {
+    Ok(state.build_host_service_status().await)
+}
+
+#[tauri::command]
+pub async fn install_host_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HostServiceStatusDto, String> {
+    let svc = state
+        .service_manager
+        .install()
+        .await
+        .map_err(|e| e.to_string())?;
+    state.host_client.trigger_reconnect();
+    state
+        .wait_for_daemon_connected(svc.daemon_pid, SERVICE_RECONNECT_WAIT)
+        .await;
+    let dto = state.build_host_service_status_from(svc);
+    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn uninstall_host_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HostServiceStatusDto, String> {
+    let svc = state
+        .service_manager
+        .uninstall()
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .wait_for_daemon_disconnected(SERVICE_RECONNECT_WAIT)
+        .await;
+    let dto = state.build_host_service_status_from(svc);
+    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn start_host_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HostServiceStatusDto, String> {
+    let svc = state
+        .service_manager
+        .start()
+        .await
+        .map_err(|e| e.to_string())?;
+    state.host_client.trigger_reconnect();
+    state
+        .wait_for_daemon_connected(svc.daemon_pid, SERVICE_RECONNECT_WAIT)
+        .await;
+    let dto = state.build_host_service_status_from(svc);
+    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn stop_host_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HostServiceStatusDto, String> {
+    let svc = state
+        .service_manager
+        .stop()
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .wait_for_daemon_disconnected(SERVICE_RECONNECT_WAIT)
+        .await;
+    let dto = state.build_host_service_status_from(svc);
+    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn restart_host_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HostServiceStatusDto, String> {
+    let svc = state
+        .service_manager
+        .restart()
+        .await
+        .map_err(|e| e.to_string())?;
+    state.host_client.trigger_reconnect();
+    state
+        .wait_for_daemon_connected(svc.daemon_pid, SERVICE_RECONNECT_WAIT)
+        .await;
+    let dto = state.build_host_service_status_from(svc);
+    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    Ok(dto)
+}
+
+// --- Existing Local Info, Permissions, Discovery, Trust, Host Control & Preferences Commands ---
+
 #[tauri::command]
 pub fn get_local_info(state: State<'_, AppState>) -> Result<LocalInfoDto, String> {
     Ok(state.local_info())
@@ -153,51 +263,48 @@ pub fn get_local_info(state: State<'_, AppState>) -> Result<LocalInfoDto, String
 
 #[tauri::command]
 pub fn get_permissions(state: State<'_, AppState>) -> Result<PermissionReport, String> {
-    Ok(state.runtime.permission_report())
+    Ok(state.permission_report())
 }
 
 #[tauri::command]
 pub async fn recheck_permissions(state: State<'_, AppState>) -> Result<PermissionReport, String> {
-    state
-        .runtime
-        .recheck_permissions()
-        .await
-        .map_err(|e| e.to_string())
+    state.recheck_permissions().await
 }
 
 #[tauri::command]
-pub fn open_permission_settings(state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .runtime
-        .open_permission_settings()
-        .map_err(|e| e.to_string())
+pub async fn open_permission_settings(state: State<'_, AppState>) -> Result<(), String> {
+    state.open_permission_settings().await
 }
 
 #[tauri::command]
 pub async fn list_discovered_peers(
     state: State<'_, AppState>,
 ) -> Result<Vec<DiscoveredPeerInfo>, String> {
-    Ok(state.runtime.list_discovered_peers().await)
+    Ok(state.list_discovered_peers_dto().await)
 }
 
 #[tauri::command]
 pub async fn list_trusted_peers(
     state: State<'_, AppState>,
 ) -> Result<Vec<TrustedPeerInfo>, String> {
-    Ok(state.runtime.list_trusted_peers().await)
+    state.list_trusted_peers_dto().await
 }
 
 #[tauri::command]
 pub async fn revoke_trusted_peer(
+    app: AppHandle,
     state: State<'_, AppState>,
     device_id: String,
 ) -> Result<bool, String> {
     let parsed = DeviceId::parse(&device_id).map_err(|e| e.to_string())?;
-    state
-        .runtime
-        .revoke_trusted_peer(parsed)
-        .await
-        .map_err(|e| e.to_string())
+    let (removed, offline_updated) = state.revoke_trusted_peer(parsed).await?;
+    if let Some(updated_list) = offline_updated {
+        let _ = app.emit(
+            CORE_EVENT_TOPIC,
+            &CoreEvent::TrustedPeersChanged(updated_list),
+        );
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -206,20 +313,12 @@ pub async fn submit_host_approval(
     request_id: u64,
     decision: HostApprovalDecision,
 ) -> Result<(), String> {
-    state
-        .runtime
-        .submit_host_approval(request_id, decision)
-        .await
-        .map_err(|e| e.to_string())
+    state.submit_host_approval(request_id, decision).await
 }
 
 #[tauri::command]
 pub async fn disconnect_active_host_session(state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .runtime
-        .disconnect_active_host_session()
-        .await
-        .map_err(|e| e.to_string())
+    state.disconnect_active_host_session().await
 }
 
 #[tauri::command]
@@ -227,16 +326,12 @@ pub async fn set_accepting_connections(
     state: State<'_, AppState>,
     accepting: bool,
 ) -> Result<(), String> {
-    state
-        .runtime
-        .set_accepting_connections(accepting)
-        .await
-        .map_err(|e| e.to_string())
+    state.set_accepting_connections(accepting).await
 }
 
 #[tauri::command]
 pub fn get_preferences(state: State<'_, AppState>) -> Result<AppPreferences, String> {
-    Ok(state.runtime.get_preferences())
+    Ok(state.get_preferences())
 }
 
 #[tauri::command]
@@ -244,12 +339,10 @@ pub async fn update_preferences(
     state: State<'_, AppState>,
     prefs: AppPreferences,
 ) -> Result<(), String> {
-    state
-        .runtime
-        .update_preferences(prefs)
-        .await
-        .map_err(|e| e.to_string())
+    state.update_preferences(prefs).await
 }
+
+// --- Controller Session Commands ---
 
 #[tauri::command]
 pub async fn connect_discovered_peer(
@@ -261,7 +354,7 @@ pub async fn connect_discovered_peer(
 ) -> Result<ConnectSessionResult, String> {
     let prefix = parse_prefix_hex(&prefix_hex)?;
     let session = state
-        .runtime
+        .controller
         .connect_discovered(prefix, addr.clone(), max_texture_size)
         .await
         .map_err(|e| e.to_string())?;
@@ -276,7 +369,7 @@ pub async fn connect_manual_peer(
     max_texture_size: u32,
 ) -> Result<ConnectSessionResult, String> {
     let session = state
-        .runtime
+        .controller
         .connect_manual(addr.clone(), max_texture_size)
         .await
         .map_err(|e| e.to_string())?;
@@ -300,7 +393,7 @@ pub async fn confirm_host_identity(
             .await;
     } else if res.is_err() && session.is_closed() {
         // Handshake failed or Host rejected the connection: preserve rejection state if present,
-        // unregister from WsBridgeServer and prune from CoreRuntime without closing the window.
+        // unregister from WsBridgeServer and prune from ControllerRuntime without closing the window.
         let close_reason = match session.state() {
             ControllerSessionState::Rejected(reason) => {
                 state.record_session_rejected(&session_id, reason);
@@ -412,12 +505,15 @@ pub async fn negotiate_video_codec(
     accepted_profiles: Vec<AvcProfileSpec>,
     supported_modes: Vec<HwVideoModeCap>,
 ) -> Result<(), String> {
-    state.verify_session_owner(&session_id, window.label())?;
-    let session = require_session(&state, &session_id)?;
-    session
-        .negotiate_video_pipeline(preferred_codec, accepted_profiles, supported_modes)
+    state
+        .negotiate_video_codec_for_window(
+            &session_id,
+            window.label(),
+            preferred_codec,
+            accepted_profiles,
+            supported_modes,
+        )
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

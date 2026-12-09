@@ -14,15 +14,18 @@ use screenlink_desktop_lib::ws_bridge::{
     MAX_HW_WS_INFLIGHT, MAX_WS_INFLIGHT, WS_TOKEN_SUBPROTOCOL_PREFIX,
 };
 use sl_core::{
-    AppPreferences, ControllerSessionState, CoreEvent, CoreRuntime, HostApprovalDecision,
-    HostConfirmAction,
+    AppPreferences, ControllerRuntime, ControllerSessionState, CoreEvent, CoreRuntime,
+    HostApprovalDecision, HostConfirmAction, HostDaemonSnapshot,
 };
+use sl_host_ipc::client::{HostClientNotification, HostIpcClient};
+use sl_host_ipc::protocol::HostIpcEvent;
+use sl_host_ipc::service::ServiceManager;
 use sl_protocol::{
     decode_slhv_packet, encode_slhv_packet, encode_ws_client_packet, AvcProfileSpec,
     CaptureStatus, HostCapabilities, HostInfo, HwVideoModeCap, HwVideoPacket, MouseButton, OsKind,
-    PhysicalKeyCode, RejectReason, SessionCloseReason, SessionTelemetry, VideoCodecKind,
-    VideoPipelineKind, WsClientPacket, SLHV_FLAG_GENERATION_CHANGED, SLHV_FLAG_KEYFRAME,
-    SLVF_FLAG_FULL_SNAPSHOT, SLVF_HEADER_BYTES, SLVF_MAGIC,
+    PermissionReport, PhysicalKeyCode, RejectReason, SessionCloseReason, SessionTelemetry,
+    VideoCodecKind, VideoPipelineKind, WsClientPacket, SLHV_FLAG_GENERATION_CHANGED,
+    SLHV_FLAG_KEYFRAME, SLVF_FLAG_FULL_SNAPSHOT, SLVF_HEADER_BYTES, SLVF_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -759,6 +762,22 @@ async fn ws_bridge_credit_coalescing_reattach_snapshot_and_orphan_teardown_witho
     bridge.shutdown();
 }
 
+fn build_test_app_state(
+    config_dir: std::path::PathBuf,
+    controller: Arc<ControllerRuntime>,
+    ws_bridge: Arc<WsBridgeServer>,
+) -> AppState {
+    let (host_client, _host_ipc_rx) = HostIpcClient::start(config_dir.clone());
+    let service_manager = ServiceManager::new(config_dir.clone(), None);
+    AppState::new(
+        config_dir,
+        controller,
+        Arc::new(host_client),
+        Arc::new(service_manager),
+        ws_bridge,
+    )
+}
+
 #[tokio::test]
 async fn core_runtime_ws_bridge_and_app_state_smoke() {
     let suffix = hex::encode(rand::random::<[u8; 6]>());
@@ -766,19 +785,23 @@ async fn core_runtime_ws_bridge_and_app_state_smoke() {
     let _ = std::fs::create_dir_all(&config_dir);
 
     let prefs = AppPreferences::for_test(&config_dir);
-    let (runtime, _event_rx) = CoreRuntime::start(config_dir.clone(), prefs)
+    let (controller, _event_rx) = ControllerRuntime::start(config_dir.clone(), prefs)
         .await
-        .expect("CoreRuntime::start should succeed with production hooks");
+        .expect("ControllerRuntime::start should succeed with production hooks");
     let ws_bridge = WsBridgeServer::start()
         .await
         .expect("WsBridgeServer::start should bind 127.0.0.1:0");
 
-    let local = runtime.local_device_info();
+    let local = controller.local_device_info();
     assert_eq!(local.device_id.as_str().len(), 64);
     assert!(ws_bridge.local_addr().ip().is_loopback());
     assert_ne!(ws_bridge.port(), 0);
 
-    let state = AppState::new(Arc::new(runtime), Arc::new(ws_bridge));
+    let state = build_test_app_state(
+        config_dir.clone(),
+        Arc::new(controller),
+        Arc::new(ws_bridge),
+    );
     state.apply_core_event(&CoreEvent::ControllerSessionActivated {
         session_id: "s-snap-1".to_string(),
         host_info: HostInfo {
@@ -896,18 +919,44 @@ async fn regression_closed_detach_no_orphan_no_zombie_resurrection_dup_origin_an
     let config_dir = std::env::temp_dir().join(format!("screenlink-task8-reg-{suffix}"));
     let _ = std::fs::create_dir_all(&config_dir);
     let prefs = AppPreferences::for_test(&config_dir);
-    let (runtime, _event_rx) = CoreRuntime::start(config_dir.clone(), prefs)
+    let (controller, _event_rx) = ControllerRuntime::start(config_dir.clone(), prefs.clone())
         .await
-        .expect("start CoreRuntime");
-    let local_id = runtime.local_device_info().device_id.clone();
+        .expect("start ControllerRuntime");
+    let local_device = controller.local_device_info();
+    let local_id = local_device.device_id.clone();
 
-    let state = AppState::new(Arc::new(runtime), Arc::clone(&bridge));
+    let state = build_test_app_state(
+        config_dir.clone(),
+        Arc::new(controller),
+        Arc::clone(&bridge),
+    );
 
-    // Cache startup HostPortFallback notice -> exposed via AppState::local_info()
-    state.apply_core_event(&CoreEvent::HostPortFallback {
-        requested: 27890,
-        actual: 54321,
+    // Cache startup HostPortFallback notice via hostd IPC notification -> exposed via AppState::local_info()
+    let _ = state.apply_host_notification(&HostClientNotification::Connected {
+        daemon_pid: std::process::id(),
+        binary_version: "0.1.0".to_string(),
+        snapshot: Box::new(HostDaemonSnapshot {
+            local_info: local_device,
+            permissions: PermissionReport {
+                screen_recording_granted: true,
+                accessibility_granted: true,
+                wayland_host_blocked: false,
+                guidance: None,
+            },
+            preferences: prefs,
+            port_fallback: None,
+            last_elevation_notice: None,
+            active_incoming: None,
+            pending_approvals: Vec::new(),
+            trusted_peers: Vec::new(),
+        }),
     });
+    let _ = state.apply_host_notification(&HostClientNotification::Event(HostIpcEvent::Core(
+        Box::new(CoreEvent::HostPortFallback {
+            requested: 27890,
+            actual: 54321,
+        }),
+    )));
     let local_dto = state.local_info();
     assert_eq!(
         local_dto.port_fallback,
@@ -1731,12 +1780,16 @@ async fn app_state_video_pipeline_snapshot_and_negotiate_video_codec_owner_autho
     let _ = std::fs::create_dir_all(&config_dir);
 
     let prefs = AppPreferences::for_test(&config_dir);
-    let (runtime, _event_rx) = CoreRuntime::start(config_dir.clone(), prefs)
+    let (controller, _event_rx) = ControllerRuntime::start(config_dir.clone(), prefs)
         .await
-        .expect("start CoreRuntime");
-    let local_id = runtime.local_device_info().device_id.clone();
+        .expect("start ControllerRuntime");
+    let local_id = controller.local_device_info().device_id.clone();
     let ws_bridge = Arc::new(WsBridgeServer::start().await.expect("start WsBridgeServer"));
-    let state = AppState::new(Arc::new(runtime), Arc::clone(&ws_bridge));
+    let state = build_test_app_state(
+        config_dir.clone(),
+        Arc::new(controller),
+        Arc::clone(&ws_bridge),
+    );
 
     let backend = HwMockBackend::new();
     ws_bridge.register_session(
@@ -2133,12 +2186,16 @@ async fn app_state_live_session_snapshot_stays_tile_until_first_idr_ack_then_fli
 
     let mut ctrl_prefs = AppPreferences::for_test(&ctrl_dir);
     ctrl_prefs.display_name = "F008-Ctrl".to_string();
-    let (ctrl_rt, mut ctrl_ev_rx) = CoreRuntime::start(ctrl_dir.clone(), ctrl_prefs)
+    let (ctrl_rt, mut ctrl_ev_rx) = ControllerRuntime::start(ctrl_dir.clone(), ctrl_prefs)
         .await
-        .expect("start ctrl CoreRuntime");
+        .expect("start ctrl ControllerRuntime");
     let ctrl_rt = Arc::new(ctrl_rt);
     let ws_bridge = Arc::new(WsBridgeServer::start().await.expect("start WsBridgeServer"));
-    let state = AppState::new(Arc::clone(&ctrl_rt), Arc::clone(&ws_bridge));
+    let state = build_test_app_state(
+        ctrl_dir.clone(),
+        Arc::clone(&ctrl_rt),
+        Arc::clone(&ws_bridge),
+    );
 
     let host_addr = format!("127.0.0.1:{}", host_info.quic_port);
     let session = ctrl_rt
