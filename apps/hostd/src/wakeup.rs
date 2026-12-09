@@ -11,6 +11,9 @@ use tracing::{info, warn};
 
 pub const APPROVAL_WAKEUP_COOLDOWN: Duration = Duration::from_secs(3);
 
+#[cfg_attr(not(unix), allow(dead_code))]
+const PROMPT_LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeupLaunchCommand {
     pub program: PathBuf,
@@ -252,13 +255,18 @@ fn spawn_detached_wakeup(launch: WakeupLaunchCommand, req: &HostApprovalRequest)
                 cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
             }
 
+            let started = Instant::now();
             match cmd.spawn() {
-                Ok(_child) => {
+                Ok(child) => {
                     info!(
                         program = %launch.program.display(),
                         request_id = req_for_thread.request_id,
                         "launched desktop approval prompt"
                     );
+                    #[cfg(unix)]
+                    reap_unix_wakeup_child(child, started, &launch.program, &req_for_thread);
+                    #[cfg(not(unix))]
+                    let _ = (child, started);
                 }
                 Err(err) => {
                     warn!(
@@ -275,6 +283,46 @@ fn spawn_detached_wakeup(launch: WakeupLaunchCommand, req: &HostApprovalRequest)
     if let Err(err) = spawn_res {
         warn!(%err, request_id = req.request_id, "failed to spawn approval wakeup thread");
         log_cli_approval_instructions(req);
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn should_log_cli_fallback_on_exit(success: bool, elapsed: Duration) -> bool {
+    !success && elapsed <= PROMPT_LAUNCH_FAILURE_WINDOW
+}
+
+#[cfg(unix)]
+fn reap_unix_wakeup_child(
+    mut child: std::process::Child,
+    started: Instant,
+    program: &Path,
+    req: &HostApprovalRequest,
+) {
+    match child.wait() {
+        Ok(status) => {
+            let elapsed = started.elapsed();
+            if !status.success() {
+                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                warn!(
+                    %status,
+                    elapsed_ms,
+                    program = %program.display(),
+                    request_id = req.request_id,
+                    "desktop approval prompt exited with non-zero status"
+                );
+                if should_log_cli_fallback_on_exit(status.success(), elapsed) {
+                    log_cli_approval_instructions(req);
+                }
+            }
+        }
+        Err(err) => {
+            warn!(
+                %err,
+                program = %program.display(),
+                request_id = req.request_id,
+                "failed to wait on desktop approval prompt child process"
+            );
+        }
     }
 }
 
@@ -402,5 +450,29 @@ mod tests {
         );
 
         assert_eq!(resolve_macos_launch_command(bundle_exe, None, None), None);
+    }
+
+    #[test]
+    fn wakeup_exit_fallback_triggers_only_on_prompt_nonzero_exit() {
+        assert!(!should_log_cli_fallback_on_exit(
+            true,
+            Duration::from_millis(20)
+        ));
+        assert!(!should_log_cli_fallback_on_exit(
+            true,
+            Duration::from_secs(30)
+        ));
+        assert!(should_log_cli_fallback_on_exit(
+            false,
+            Duration::from_millis(50)
+        ));
+        assert!(should_log_cli_fallback_on_exit(
+            false,
+            PROMPT_LAUNCH_FAILURE_WINDOW
+        ));
+        assert!(!should_log_cli_fallback_on_exit(
+            false,
+            PROMPT_LAUNCH_FAILURE_WINDOW + Duration::from_millis(1)
+        ));
     }
 }
