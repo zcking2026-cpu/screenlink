@@ -660,14 +660,17 @@ async fn handle_connection<S>(
                             _ = conn_close_rx.changed() => false,
                             res = rpc_tx.send(outgoing) => res.is_ok(),
                         };
+                        if let Some(flushed_rx) = flushed_rx {
+                            if send_ok {
+                                // Flush the Ack frame onto the socket BEFORE notifying daemon
+                                // shutdown so an immediate `server.shutdown()` cannot race ahead
+                                // of the reply.
+                                let _ = tokio::time::timeout(IPC_WRITE_TIMEOUT, flushed_rx).await;
+                            }
+                            let _ = shared.daemon_shutdown_tx.send(true);
+                        }
                         if !send_ok {
                             break;
-                        }
-                        if let Some(flushed_rx) = flushed_rx {
-                            // Flush the Ack frame onto the socket BEFORE notifying daemon shutdown
-                            // so an immediate `server.shutdown()` cannot race ahead of the reply.
-                            let _ = tokio::time::timeout(IPC_WRITE_TIMEOUT, flushed_rx).await;
-                            let _ = shared.daemon_shutdown_tx.send(true);
                         }
                     }
                     Ok(IpcClientFrame::Auth { .. }) => {

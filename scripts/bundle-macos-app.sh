@@ -51,6 +51,7 @@ if [[ ! -f "${HOSTD_BIN}" ]]; then
 fi
 
 TARGET_HOSTD="${APP_PATH}/Contents/MacOS/screenlink-hostd"
+rm -f "${TARGET_HOSTD}"
 cp "${HOSTD_BIN}" "${TARGET_HOSTD}"
 chmod +x "${TARGET_HOSTD}"
 echo "Bundled screenlink-hostd into ${TARGET_HOSTD}"

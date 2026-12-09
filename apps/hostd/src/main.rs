@@ -170,8 +170,8 @@ async fn dispatch_cli(cli: CliArgs) -> Result<(), DynError> {
 }
 
 async fn run_daemon(config_dir: PathBuf, smoke_check: bool) -> Result<(), DynError> {
-    // Hold `_lock` across the entire daemon lifecycle and drop it only after IPC metadata and
-    // runtime sockets have been completely shut down.
+    // Hold `_lock` across the entire daemon lifecycle and drop it only after runtime sockets
+    // and IPC metadata have been completely shut down.
     let _lock = paths::acquire_hostd_lock(&config_dir)?;
 
     let prefs_path = config_dir.join("preferences.json");
@@ -230,8 +230,8 @@ async fn run_daemon(config_dir: PathBuf, smoke_check: bool) -> Result<(), DynErr
         }
         .await;
 
-        ipc_server.shutdown().await;
         runtime.shutdown().await;
+        ipc_server.shutdown().await;
         drop(_lock);
 
         smoke_res?;
@@ -243,8 +243,8 @@ async fn run_daemon(config_dir: PathBuf, smoke_check: bool) -> Result<(), DynErr
     wait_for_shutdown_signal(&mut shutdown_rx).await;
 
     info!("shutting down screenlink-hostd");
-    ipc_server.shutdown().await;
     runtime.shutdown().await;
+    ipc_server.shutdown().await;
     drop(_lock);
     Ok(())
 }

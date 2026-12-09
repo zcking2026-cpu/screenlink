@@ -168,8 +168,14 @@ export function PreferencesView({
   const daemonStopped = hostService !== null && !hostService.daemon_connected;
   const hostDisabled =
     daemonStopped || Boolean(permissions?.wayland_host_blocked) || !localInfo?.host_active;
-  const serviceControlsDisabled =
+  const binaryRequiredControlsDisabled =
     !hostService || !hostService.hostd_binary_found || hostServiceBusy;
+  const stopControlDisabled =
+    !hostService || !hostService.daemon_connected || hostServiceBusy;
+  const autostartSwitchDisabled =
+    !hostService ||
+    hostServiceBusy ||
+    (!hostService.autostart_installed && !hostService.hostd_binary_found);
   const displayedError = error ?? hostServiceError;
 
   return (
@@ -247,18 +253,19 @@ export function PreferencesView({
                     ? formatServiceMechanism(hostService.service_mechanism)
                     : "正在获取系统登录自启机制…"}
                 </div>
-                {hostService?.hostd_binary_path ? (
+                {hostService?.hostd_binary_path && (
                   <div
                     className="sl-mono sl-selectable mt-1 truncate text-[11.5px] text-[var(--sl-text-tertiary)]"
                     title={hostService.hostd_binary_path}
                   >
                     {hostService.hostd_binary_path}
                   </div>
-                ) : hostService && !hostService.hostd_binary_found ? (
+                )}
+                {hostService && !hostService.hostd_binary_found && (
                   <div className="mt-1 text-[11.5px] text-[var(--sl-orange)]">
                     未检测到同目录 screenlink-hostd 可执行文件，请检查应用打包或安装目录。
                   </div>
-                ) : null}
+                )}
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
@@ -266,7 +273,7 @@ export function PreferencesView({
                   <>
                     <button
                       type="button"
-                      disabled={serviceControlsDisabled}
+                      disabled={binaryRequiredControlsDisabled}
                       onClick={() => void runServiceAction(onRestartHostService)}
                       className="sl-btn sl-btn-secondary sl-btn-sm"
                     >
@@ -275,7 +282,7 @@ export function PreferencesView({
                     </button>
                     <button
                       type="button"
-                      disabled={serviceControlsDisabled}
+                      disabled={stopControlDisabled}
                       onClick={() => void runServiceAction(onStopHostService)}
                       className="sl-btn sl-btn-danger-soft sl-btn-sm"
                     >
@@ -286,7 +293,7 @@ export function PreferencesView({
                 ) : (
                   <button
                     type="button"
-                    disabled={serviceControlsDisabled}
+                    disabled={binaryRequiredControlsDisabled}
                     onClick={() => void runServiceAction(onStartHostService)}
                     className="sl-btn sl-btn-primary sl-btn-sm"
                   >
@@ -321,7 +328,7 @@ export function PreferencesView({
                 </div>
                 <button
                   type="button"
-                  disabled={serviceControlsDisabled}
+                  disabled={binaryRequiredControlsDisabled}
                   onClick={() => void runServiceAction(onInstallHostService)}
                   className="sl-btn sl-btn-secondary sl-btn-sm shrink-0"
                 >
@@ -348,7 +355,7 @@ export function PreferencesView({
                 aria-label="登录时自动启动监听服务"
                 aria-checked={Boolean(hostService?.autostart_installed)}
                 data-checked={Boolean(hostService?.autostart_installed)}
-                disabled={serviceControlsDisabled}
+                disabled={autostartSwitchDisabled}
                 onClick={() =>
                   void runServiceAction(
                     hostService?.autostart_installed

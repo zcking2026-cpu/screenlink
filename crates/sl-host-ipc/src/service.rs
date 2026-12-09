@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::client::HostIpcConnection;
-use crate::paths::{default_config_dir, ipc_metadata_path};
+use crate::paths::{default_config_dir, hostd_lock_path, ipc_metadata_path, paths_equal};
 use crate::protocol::{read_ipc_metadata, IpcClientKind, IpcRequest};
 use crate::HostIpcError;
 
@@ -158,11 +158,80 @@ impl ServiceManager {
         }
     }
 
+    fn is_hostd_lock_released(&self) -> bool {
+        let lock_path = hostd_lock_path(&self.config_dir);
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(err) => {
+                warn!(
+                    %err,
+                    path = %lock_path.display(),
+                    "failed to open hostd.lock while probing daemon shutdown"
+                );
+                return false;
+            }
+        };
+
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                true
+            }
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(err)) => {
+                warn!(
+                    %err,
+                    path = %lock_path.display(),
+                    "failed to probe hostd.lock while waiting for daemon shutdown"
+                );
+                false
+            }
+        }
+    }
+
+    /// Ensures no daemon is currently running or mid-exit before spawning/kickstarting a new
+    /// instance. Returns `Ok(true)` if a live daemon is already reachable over IPC, or `Ok(false)`
+    /// once both `probe_daemon()` is false and `hostd.lock` is released.
+    #[cfg_attr(
+        not(any(target_os = "macos", windows, target_os = "linux")),
+        allow(dead_code)
+    )]
+    async fn wait_for_start_precondition(&self) -> Result<bool, HostIpcError> {
+        if self.probe_daemon().await.0 {
+            return Ok(true);
+        }
+        if self.is_hostd_lock_released() {
+            return Ok(false);
+        }
+
+        let deadline = tokio::time::Instant::now() + DAEMON_WAIT_TIMEOUT;
+        loop {
+            if self.probe_daemon().await.0 {
+                return Ok(true);
+            }
+            if self.is_hostd_lock_released() {
+                return Ok(self.probe_daemon().await.0);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(HostIpcError::Service(format!(
+                    "host daemon lock remained held without becoming reachable within {} ms",
+                    DAEMON_WAIT_TIMEOUT.as_millis()
+                )));
+            }
+            tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        }
+    }
+
     async fn wait_for_daemon_stopped(&self) -> Result<(), HostIpcError> {
         let deadline = tokio::time::Instant::now() + DAEMON_WAIT_TIMEOUT;
         loop {
             let (running, _) = self.probe_daemon().await;
-            if !running {
+            if !running && self.is_hostd_lock_released() {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -178,9 +247,17 @@ impl ServiceManager {
     async fn stop_daemon_via_ipc(&self) -> Result<(), HostIpcError> {
         match read_ipc_metadata(&ipc_metadata_path(&self.config_dir)) {
             Ok(_) => {}
-            Err(HostIpcError::NotRunning) => return Ok(()),
+            Err(HostIpcError::NotRunning) => {
+                if !self.is_hostd_lock_released() {
+                    return self.wait_for_daemon_stopped().await;
+                }
+                return Ok(());
+            }
             Err(err) => {
                 warn!(%err, "ignoring unreadable IPC metadata while stopping daemon");
+                if !self.is_hostd_lock_released() {
+                    return self.wait_for_daemon_stopped().await;
+                }
                 return Ok(());
             }
         }
@@ -188,7 +265,12 @@ impl ServiceManager {
         let connect_fut = HostIpcConnection::connect(&self.config_dir, IpcClientKind::Cli, false);
         let conn = match tokio::time::timeout(DAEMON_PROBE_TIMEOUT, connect_fut).await {
             Ok(Ok((conn, _snapshot, _pid, _version))) => conn,
-            Ok(Err(HostIpcError::NotRunning)) => return Ok(()),
+            Ok(Err(HostIpcError::NotRunning)) => {
+                if !self.is_hostd_lock_released() {
+                    return self.wait_for_daemon_stopped().await;
+                }
+                return Ok(());
+            }
             Ok(Err(HostIpcError::Disconnected)) => {
                 // Daemon may close an accepted IPC socket mid-handshake during async teardown
                 // (e.g. immediately after `launchctl bootout` or `systemctl --user disable --now`).
@@ -531,41 +613,6 @@ pub fn detect_path_mismatch(registered: Option<&Path>, expected: Option<&Path>) 
     }
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    let (resolved_a, resolved_b) = match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => (ca, cb),
-        _ => (a.to_path_buf(), b.to_path_buf()),
-    };
-
-    #[cfg(windows)]
-    {
-        normalize_windows_path(&resolved_a) == normalize_windows_path(&resolved_b)
-    }
-
-    #[cfg(not(windows))]
-    {
-        resolved_a == resolved_b
-    }
-}
-
-#[cfg(windows)]
-fn normalize_windows_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.into_owned()
-    };
-
-    let mut normalized = stripped.replace('/', r"\");
-    while normalized.len() > 3 && normalized.ends_with('\\') {
-        normalized.pop();
-    }
-    normalized.to_lowercase()
-}
-
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -675,6 +722,7 @@ fn quote_systemd_arg(arg: &str) -> String {
             '\\' => out.push_str(r"\\"),
             '"' => out.push_str(r#"\""#),
             '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
             '\n' => out.push_str(r"\n"),
             '\r' => out.push_str(r"\r"),
             '\t' => out.push_str(r"\t"),
@@ -745,7 +793,7 @@ fn parse_systemd_args(value: &str) -> Option<Vec<String>> {
         if escaped {
             raw.push('\\');
         }
-        args.push(unescape_double_percent(&raw));
+        args.push(unescape_double_dollar(&unescape_double_percent(&raw)));
     }
 
     if args.is_empty() || args[0].is_empty() {
@@ -903,6 +951,20 @@ fn unescape_double_percent(s: &str) -> String {
         if ch == '%' && chars.peek() == Some(&'%') {
             chars.next();
             out.push('%');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unescape_double_dollar(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '$' && chars.peek() == Some(&'$') {
+            chars.next();
+            out.push('$');
         } else {
             out.push(ch);
         }
@@ -1152,6 +1214,8 @@ mod platform {
         let had_loaded_job = matches!(bootout_res, Ok(out) if out.status.success());
         if mgr.probe_daemon().await.0 {
             let _ = mgr.stop_daemon_via_ipc().await;
+        } else if !mgr.is_hostd_lock_released() {
+            let _ = mgr.wait_for_daemon_stopped().await;
         }
 
         // `launchctl bootout` can finish unloading asynchronously on macOS; retry bootstrap
@@ -1221,7 +1285,7 @@ mod platform {
     }
 
     pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
-        if mgr.probe_daemon().await.0 {
+        if mgr.wait_for_start_precondition().await? {
             return Ok(mgr.status().await);
         }
 
@@ -1246,7 +1310,11 @@ mod platform {
             .await;
             run_command_checked(
                 "launchctl",
-                vec![OsString::from("kickstart"), OsString::from(target)],
+                vec![
+                    OsString::from("kickstart"),
+                    OsString::from("-k"),
+                    OsString::from(target),
+                ],
             )
             .await?;
         } else {
@@ -1513,6 +1581,9 @@ mod platform {
         let bin = mgr.require_expected_binary()?;
         let command = format_windows_run_command(bin, mgr.effective_custom_config_dir());
         write_windows_run_value(&command)?;
+        if mgr.probe_daemon().await.0 {
+            stop(mgr).await?;
+        }
         start(mgr).await
     }
 
@@ -1523,7 +1594,7 @@ mod platform {
     }
 
     pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
-        if mgr.probe_daemon().await.0 {
+        if mgr.wait_for_start_precondition().await? {
             return Ok(mgr.status().await);
         }
 
@@ -1680,7 +1751,7 @@ mod platform {
             )
             .await?;
 
-            if mgr.probe_daemon().await.0 {
+            if mgr.probe_daemon().await.0 || !mgr.is_hostd_lock_released() {
                 let _ = run_command_output(
                     "systemctl",
                     vec![
@@ -1692,6 +1763,8 @@ mod platform {
                 .await;
                 if mgr.probe_daemon().await.0 {
                     mgr.stop_daemon_via_ipc().await?;
+                } else {
+                    mgr.wait_for_daemon_stopped().await?;
                 }
             }
 
@@ -1713,6 +1786,9 @@ mod platform {
             let desktop_text =
                 render_linux_xdg_autostart_desktop(bin, mgr.effective_custom_config_dir());
             write_text_file_atomic(&desktop_path, &desktop_text)?;
+            if mgr.probe_daemon().await.0 {
+                stop(mgr).await?;
+            }
             start(mgr).await
         }
     }
@@ -1758,7 +1834,7 @@ mod platform {
     }
 
     pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
-        if mgr.probe_daemon().await.0 {
+        if mgr.wait_for_start_precondition().await? {
             return Ok(mgr.status().await);
         }
 
@@ -1970,6 +2046,23 @@ mod tests {
             Some(bin.to_path_buf())
         );
 
+        // Dollar signs must be escaped as `$$` in ExecStart so systemd does not perform
+        // environment variable expansion, and must round-trip cleanly back to `$`.
+        let dollar_bin = Path::new("/opt/ScreenLink $HOST/100% $$/screenlink-hostd");
+        let dollar_dir = Path::new("/home/tester/$USER config/100%");
+        let dollar_unit = render_linux_systemd_unit(dollar_bin, Some(dollar_dir));
+        assert!(dollar_unit.contains("$$HOST"));
+        assert!(dollar_unit.contains("$$$$"));
+        assert!(dollar_unit.contains("$$USER"));
+        assert_eq!(
+            parse_linux_systemd_exec_start(&dollar_unit),
+            Some(dollar_bin.to_path_buf())
+        );
+        assert_eq!(
+            parse_linux_systemd_config_dir(&dollar_unit),
+            Some(dollar_dir.to_path_buf())
+        );
+
         // Simple path without spaces stays clean and unquoted while still round-tripping.
         let simple_bin = Path::new("/usr/local/bin/screenlink-hostd");
         let simple_unit = render_linux_systemd_unit(simple_bin, None);
@@ -2139,8 +2232,8 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let _ = shutdown_rx.changed().await;
-            server.shutdown().await;
             runtime.shutdown().await;
+            server.shutdown().await;
         });
 
         let running = mgr.status().await;
@@ -2281,5 +2374,65 @@ mod tests {
         assert_eq!(status.daemon_pid, None);
 
         accept_task.await.expect("accept task");
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_stopped_waits_for_hostd_lock_after_ipc_metadata_removed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1. Fresh dir with no hostd-ipc.json and no hostd.lock returns immediately.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let empty_mgr = ServiceManager::new(empty_dir.path().to_path_buf(), None);
+        empty_mgr
+            .wait_for_daemon_stopped()
+            .await
+            .expect("missing lock file should be treated as stopped");
+
+        // 2. When hostd-ipc.json is already gone but hostd.lock is still held,
+        //    wait_for_daemon_stopped MUST block until the lock is released.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = crate::paths::acquire_hostd_lock(dir.path()).expect("acquire hostd.lock");
+        assert!(!ipc_metadata_path(dir.path()).exists());
+        assert!(hostd_lock_path(dir.path()).exists());
+
+        let mgr = ServiceManager::new(dir.path().to_path_buf(), None);
+        assert!(!mgr.probe_daemon().await.0);
+        assert!(!mgr.is_hostd_lock_released());
+
+        let lock_released = Arc::new(AtomicBool::new(false));
+        let lock_released_task = Arc::clone(&lock_released);
+        let release_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            lock_released_task.store(true, Ordering::SeqCst);
+            drop(lock);
+        });
+
+        let started = tokio::time::Instant::now();
+        mgr.wait_for_daemon_stopped()
+            .await
+            .expect("wait_for_daemon_stopped should return once hostd.lock is dropped");
+        let elapsed = started.elapsed();
+
+        release_handle.await.expect("lock release task");
+        assert!(
+            lock_released.load(Ordering::SeqCst),
+            "wait_for_daemon_stopped returned before hostd.lock was released"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "expected wait_for_daemon_stopped to wait for lock release, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "wait_for_daemon_stopped should return promptly after lock release, elapsed={elapsed:?}"
+        );
+
+        // 3. Subsequent wait while hostd.lock exists on disk (unlocked) returns immediately.
+        let quick_start = tokio::time::Instant::now();
+        mgr.wait_for_daemon_stopped()
+            .await
+            .expect("unlocked hostd.lock should return immediately");
+        assert!(quick_start.elapsed() < Duration::from_millis(500));
     }
 }

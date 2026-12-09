@@ -203,6 +203,7 @@ function MainAppWindow() {
       void refreshTrusted();
       void refreshDiscovered();
       if (status.daemon_connected && prevConnected !== true) {
+        setHostServiceError(null);
         void tauriApi
           .getPreferences()
           .then((p) => {
@@ -354,7 +355,6 @@ function MainAppWindow() {
       hostServiceBusyRef.current = true;
       setHostServiceBusy(true);
       setHostServiceError(null);
-      setConnectError(null);
       try {
         const prevConnected = prevDaemonConnectedRef.current;
         const next = await action();
@@ -373,7 +373,6 @@ function MainAppWindow() {
       } catch (err) {
         const msg = `${label}失败：${String(err)}`;
         setHostServiceError(msg);
-        setConnectError(msg);
       } finally {
         hostServiceBusyRef.current = false;
         setHostServiceBusy(false);
@@ -557,6 +556,27 @@ function MainAppWindow() {
             setElevationNotice(null);
           }}
         />
+
+        {hostServiceError && activeTab !== "preferences" && (
+          <div
+            role="alert"
+            className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-[12px] border px-3.5 py-2 text-[12.5px]"
+            style={{
+              background: "var(--sl-red-soft)",
+              borderColor: "rgba(255, 59, 48, 0.28)",
+              color: "var(--sl-red)",
+            }}
+          >
+            <span className="min-w-0 break-words">{hostServiceError}</span>
+            <button
+              type="button"
+              onClick={() => setHostServiceError(null)}
+              className="shrink-0 text-[12px] font-medium underline opacity-85 hover:opacity-100"
+            >
+              知道了
+            </button>
+          </div>
+        )}
 
         <div className="min-h-0 flex-1 overflow-hidden">
           {activeTab === "devices" && (

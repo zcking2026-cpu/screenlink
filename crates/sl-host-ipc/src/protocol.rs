@@ -268,9 +268,10 @@ pub async fn read_ipc_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
 
 fn map_stream_io_err(err: std::io::Error) -> HostIpcError {
     match err.kind() {
-        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => {
-            HostIpcError::Disconnected
-        }
+        ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe => HostIpcError::Disconnected,
         _ => HostIpcError::Io(err),
     }
 }
@@ -349,5 +350,23 @@ mod tests {
         let err = read_ipc_metadata(&dir.path().join("hostd-ipc.json"))
             .expect_err("missing metadata should fail");
         assert!(matches!(err, HostIpcError::NotRunning));
+    }
+
+    #[test]
+    fn map_stream_io_err_maps_connection_aborted_to_disconnected() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            let mapped = map_stream_io_err(std::io::Error::new(kind, "peer gone"));
+            assert!(
+                matches!(mapped, HostIpcError::Disconnected),
+                "expected Disconnected for {kind:?}, got {mapped:?}"
+            );
+        }
+        let other = map_stream_io_err(std::io::Error::new(ErrorKind::PermissionDenied, "denied"));
+        assert!(matches!(other, HostIpcError::Io(_)));
     }
 }

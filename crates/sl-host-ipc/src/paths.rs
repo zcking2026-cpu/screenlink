@@ -90,6 +90,43 @@ pub fn hostd_lock_path(config_dir: &Path) -> PathBuf {
     config_dir.join("hostd.lock")
 }
 
+/// Compares two filesystem paths for equality, canonicalizing both when they exist on disk
+/// and applying Windows verbatim/UNC/slash/case normalization on Windows.
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    let (resolved_a, resolved_b) = match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => (ca, cb),
+        _ => (a.to_path_buf(), b.to_path_buf()),
+    };
+
+    #[cfg(windows)]
+    {
+        normalize_windows_path(&resolved_a) == normalize_windows_path(&resolved_b)
+    }
+
+    #[cfg(not(windows))]
+    {
+        resolved_a == resolved_b
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    let mut normalized = stripped.replace('/', r"\");
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized.to_lowercase()
+}
+
 /// Pure helper selecting the Unix domain socket path for `config_dir` and `uid`.
 ///
 /// Uses `<config_dir>/run/hostd.sock` when its encoded byte length fits within 92 bytes
@@ -254,5 +291,22 @@ mod tests {
         assert!(found.is_absolute());
         assert!(found.is_file());
         assert!(find_companion_binary("definitely-nonexistent-screenlink-bin-xyz").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_equal_normalizes_unc_verbatim_slashes_and_unicode_case() {
+        assert!(paths_equal(
+            Path::new(r"\\?\UNC\Server\Share\ÄÖÜ\Config\"),
+            Path::new(r"//server/share/äöü/config"),
+        ));
+        assert!(paths_equal(
+            Path::new(r"\\?\D:\Project\屏幕互联\Config\"),
+            Path::new("d:/project/屏幕互联/config"),
+        ));
+        assert!(!paths_equal(
+            Path::new(r"\\?\UNC\Server\ShareA\Config"),
+            Path::new(r"\\server\shareb\config"),
+        ));
     }
 }

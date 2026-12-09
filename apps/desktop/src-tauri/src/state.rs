@@ -286,24 +286,30 @@ impl AppState {
 
     pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), String> {
         if self.host_client.is_connected() {
-            self.host_client
+            let resp = self
+                .host_client
                 .request(IpcRequest::UpdatePreferences {
                     prefs: prefs.clone(),
                 })
                 .await
                 .map_err(map_host_ipc_err)?;
-            {
-                let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref mut snap) = cache.snapshot {
-                    snap.preferences = prefs.clone();
-                    snap.local_info.display_name = prefs.display_name.clone();
+            match resp {
+                IpcResponsePayload::Ack => {
+                    {
+                        let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref mut snap) = cache.snapshot {
+                            snap.preferences = prefs.clone();
+                            snap.local_info.display_name = prefs.display_name.clone();
+                        }
+                    }
+                    // Daemon is the single writer to `preferences.json` while online.
+                    self.controller
+                        .update_local_preferences(prefs, false)
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
                 }
+                _ => Err("unexpected IPC response for UpdatePreferences".to_string()),
             }
-            // Daemon is the single writer to `preferences.json` while online.
-            self.controller
-                .update_local_preferences(prefs, false)
-                .map_err(|e| e.to_string())?;
-            Ok(())
         } else {
             // Persist cleanly to `preferences.json` while `hostd` is stopped.
             self.controller
@@ -1505,10 +1511,17 @@ mod tests {
         assert_eq!(listed[0].device_id, peer_id);
 
         let (revoked, updated_list) = state
-            .revoke_trusted_peer_offline(&peer_id)
-            .expect("offline revoke");
+            .revoke_trusted_peer(peer_id.clone())
+            .await
+            .expect("offline revoke_trusted_peer");
         assert!(revoked);
         assert_eq!(updated_list.expect("updated trusted list").len(), 0);
+        let (revoked_again, updated_again) = state
+            .revoke_trusted_peer(peer_id.clone())
+            .await
+            .expect("second offline revoke_trusted_peer");
+        assert!(!revoked_again);
+        assert!(updated_again.is_none());
         assert!(state
             .list_trusted_peers_dto()
             .await
@@ -1742,6 +1755,65 @@ mod tests {
             disconnected_dto.service_mechanism,
             ServiceMechanism::MacOsLaunchAgent
         );
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_ensure_passive_discovery_enables_fallback_only_when_disconnected() {
+        let dir = tempdir().expect("create tempdir");
+        // Seed a stale hostd-ipc.json so AppState::new defers enabling passive discovery.
+        std::fs::write(ipc_metadata_path(dir.path()), b"{}")
+            .expect("write stale hostd-ipc.json");
+
+        let prefs = AppPreferences::for_test(dir.path());
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), prefs.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let local_device = controller.local_device_info();
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        // Stale metadata prevented immediate passive discovery bind on startup.
+        assert!(!state.is_daemon_connected());
+        assert!(!state.controller.is_passive_discovery_enabled());
+
+        // Grace-period fallback enables passive discovery while still disconnected.
+        state.ensure_passive_discovery_if_disconnected();
+        assert!(state.controller.is_passive_discovery_enabled());
+
+        // Once connected to hostd, passive discovery is disabled and calling the fallback hook
+        // again must NOT re-enable it.
+        let snap = HostDaemonSnapshot {
+            local_info: local_device,
+            permissions: granted_permissions(),
+            preferences: prefs,
+            port_fallback: None,
+            last_elevation_notice: None,
+            active_incoming: None,
+            pending_approvals: Vec::new(),
+            trusted_peers: Vec::new(),
+        };
+        let _ = state.apply_host_notification(&HostClientNotification::Connected {
+            daemon_pid: 4242,
+            binary_version: "0.1.0".to_string(),
+            snapshot: Box::new(snap),
+        });
+        assert!(state.is_daemon_connected());
+        assert!(!state.controller.is_passive_discovery_enabled());
+
+        state.ensure_passive_discovery_if_disconnected();
+        assert!(!state.controller.is_passive_discovery_enabled());
 
         state.shutdown().await;
     }

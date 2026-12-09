@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sl_core::HostApprovalRequest;
-use sl_host_ipc::paths::{default_config_dir, find_companion_binary};
+use sl_host_ipc::paths::{default_config_dir, find_companion_binary, paths_equal};
 use sl_host_ipc::ApprovalWakeupHook;
 use tracing::{info, warn};
 
@@ -21,44 +21,79 @@ pub struct WakeupLaunchCommand {
     pub custom_config_dir: Option<PathBuf>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WakeupOutcome {
+    GuiLaunched,
+    GuiSuppressedByCooldown,
+    CliInstructionsLogged,
+}
+
+type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
+type GuiResolverFn = Arc<dyn Fn() -> Option<WakeupLaunchCommand> + Send + Sync>;
+type GuiLauncherFn = Arc<dyn Fn(WakeupLaunchCommand, &HostApprovalRequest) + Send + Sync>;
+type CliFallbackFn = Arc<dyn Fn(&HostApprovalRequest) + Send + Sync>;
+
 pub struct ApprovalWakeup {
     cooldown: Duration,
-    last_triggered: Mutex<Option<Instant>>,
-    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
-    launcher: Arc<dyn Fn(&HostApprovalRequest) + Send + Sync>,
+    last_gui_launch: Mutex<Option<Instant>>,
+    clock: ClockFn,
+    resolve_gui: GuiResolverFn,
+    gui_launcher: GuiLauncherFn,
+    cli_fallback: CliFallbackFn,
 }
 
 impl ApprovalWakeup {
-    pub fn with_hooks<C, L>(cooldown: Duration, clock: C, launcher: L) -> Self
+    pub fn with_hooks<C, R, L, F>(
+        cooldown: Duration,
+        clock: C,
+        resolve_gui: R,
+        gui_launcher: L,
+        cli_fallback: F,
+    ) -> Self
     where
         C: Fn() -> Instant + Send + Sync + 'static,
-        L: Fn(&HostApprovalRequest) + Send + Sync + 'static,
+        R: Fn() -> Option<WakeupLaunchCommand> + Send + Sync + 'static,
+        L: Fn(WakeupLaunchCommand, &HostApprovalRequest) + Send + Sync + 'static,
+        F: Fn(&HostApprovalRequest) + Send + Sync + 'static,
     {
         Self {
             cooldown,
-            last_triggered: Mutex::new(None),
+            last_gui_launch: Mutex::new(None),
             clock: Arc::new(clock),
-            launcher: Arc::new(launcher),
+            resolve_gui: Arc::new(resolve_gui),
+            gui_launcher: Arc::new(gui_launcher),
+            cli_fallback: Arc::new(cli_fallback),
         }
     }
 
-    /// Attempts to invoke the approval wakeup launcher, enforcing the configured cooldown window.
+    /// Dispatches an approval wakeup when no desktop GUI subscriber is attached.
     ///
-    /// Returns `true` if the launcher was invoked and `false` if suppressed by cooldown.
-    pub fn trigger(&self, req: &HostApprovalRequest) -> bool {
+    /// When a desktop GUI launcher resolves, enforces the configured cooldown window to avoid
+    /// spawning duplicate GUI processes. When no GUI launcher resolves (headless mode), always
+    /// logs CLI approval instructions without applying the GUI launch cooldown so distinct
+    /// approval requests arriving within the cooldown window are never suppressed.
+    pub fn trigger(&self, req: &HostApprovalRequest) -> WakeupOutcome {
+        let Some(cmd) = (self.resolve_gui)() else {
+            (self.cli_fallback)(req);
+            return WakeupOutcome::CliInstructionsLogged;
+        };
+
         let now = (self.clock)();
         {
-            let mut last = self.last_triggered.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last = self
+                .last_gui_launch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = *last {
                 if now.saturating_duration_since(prev) < self.cooldown {
-                    return false;
+                    return WakeupOutcome::GuiSuppressedByCooldown;
                 }
             }
             *last = Some(now);
         }
 
-        (self.launcher)(req);
-        true
+        (self.gui_launcher)(cmd, req);
+        WakeupOutcome::GuiLaunched
     }
 }
 
@@ -67,13 +102,9 @@ pub fn build_approval_wakeup_hook(config_dir: PathBuf) -> ApprovalWakeupHook {
     let wakeup = Arc::new(ApprovalWakeup::with_hooks(
         APPROVAL_WAKEUP_COOLDOWN,
         Instant::now,
-        move |req| {
-            if let Some(cmd) = resolve_desktop_launch_command(custom_config_dir.as_deref()) {
-                spawn_detached_wakeup(cmd, req);
-            } else {
-                log_cli_approval_instructions(req);
-            }
-        },
+        move || resolve_desktop_launch_command(custom_config_dir.as_deref()),
+        spawn_detached_wakeup,
+        log_cli_approval_instructions,
     ));
 
     Arc::new(move |req| {
@@ -142,24 +173,7 @@ pub fn resolve_macos_launch_command(
 
 fn effective_custom_config_dir(config_dir: &Path) -> Option<PathBuf> {
     let default_dir = default_config_dir();
-    let (resolved_a, resolved_b) =
-        match (std::fs::canonicalize(config_dir), std::fs::canonicalize(&default_dir)) {
-            (Ok(a), Ok(b)) => (a, b),
-            _ => (config_dir.to_path_buf(), default_dir),
-        };
-    #[cfg(windows)]
-    let equal = {
-        let norm = |p: &Path| {
-            let s = p.to_string_lossy().replace('/', r"\");
-            let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-            s.trim_end_matches('\\').to_ascii_lowercase()
-        };
-        norm(&resolved_a) == norm(&resolved_b)
-    };
-    #[cfg(not(windows))]
-    let equal = resolved_a == resolved_b;
-
-    if equal {
+    if paths_equal(config_dir, &default_dir) {
         None
     } else {
         Some(config_dir.to_path_buf())
@@ -366,50 +380,119 @@ mod tests {
     }
 
     #[test]
-    fn approval_wakeup_enforces_3s_cooldown() {
+    fn approval_wakeup_enforces_3s_cooldown_for_gui_launches() {
         let base = Instant::now();
         let clock_now = Arc::new(Mutex::new(base));
         let clock_ref = Arc::clone(&clock_now);
 
         let launches = Arc::new(AtomicUsize::new(0));
         let launches_ref = Arc::clone(&launches);
+        let cli_logs = Arc::new(AtomicUsize::new(0));
+        let cli_logs_ref = Arc::clone(&cli_logs);
 
         let wakeup = ApprovalWakeup::with_hooks(
             APPROVAL_WAKEUP_COOLDOWN,
             move || *clock_ref.lock().unwrap(),
-            move |_req| {
+            || {
+                Some(WakeupLaunchCommand {
+                    program: PathBuf::from("/usr/local/bin/screenlink-desktop"),
+                    args: vec!["--approval-prompt".to_string()],
+                    custom_config_dir: None,
+                })
+            },
+            move |_cmd, _req| {
                 launches_ref.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_req| {
+                cli_logs_ref.fetch_add(1, Ordering::SeqCst);
             },
         );
 
         let req = sample_request(1);
-        assert!(wakeup.trigger(&req), "first trigger must launch");
+        assert_eq!(
+            wakeup.trigger(&req),
+            WakeupOutcome::GuiLaunched,
+            "first trigger must launch"
+        );
         assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(cli_logs.load(Ordering::SeqCst), 0);
 
         *clock_now.lock().unwrap() = base + Duration::from_secs(1);
-        assert!(!wakeup.trigger(&req), "trigger within 3s must be suppressed");
+        assert_eq!(
+            wakeup.trigger(&req),
+            WakeupOutcome::GuiSuppressedByCooldown,
+            "trigger within 3s must be suppressed"
+        );
         assert_eq!(launches.load(Ordering::SeqCst), 1);
 
         *clock_now.lock().unwrap() = base + Duration::from_millis(2999);
-        assert!(
-            !wakeup.trigger(&req),
+        assert_eq!(
+            wakeup.trigger(&req),
+            WakeupOutcome::GuiSuppressedByCooldown,
             "trigger at 2999ms must still be suppressed"
         );
         assert_eq!(launches.load(Ordering::SeqCst), 1);
 
         *clock_now.lock().unwrap() = base + Duration::from_secs(3);
-        assert!(
+        assert_eq!(
             wakeup.trigger(&req),
+            WakeupOutcome::GuiLaunched,
             "trigger at >= 3s cooldown boundary must launch again"
         );
         assert_eq!(launches.load(Ordering::SeqCst), 2);
 
         *clock_now.lock().unwrap() = base + Duration::from_secs(4);
-        assert!(
-            !wakeup.trigger(&req),
+        assert_eq!(
+            wakeup.trigger(&req),
+            WakeupOutcome::GuiSuppressedByCooldown,
             "subsequent trigger within 3s of second launch must be suppressed"
         );
         assert_eq!(launches.load(Ordering::SeqCst), 2);
+        assert_eq!(cli_logs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn headless_cli_approval_logging_is_never_suppressed_by_gui_cooldown() {
+        let base = Instant::now();
+        let clock_now = Arc::new(Mutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launches_ref = Arc::clone(&launches);
+        let logged_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let logged_ids_ref = Arc::clone(&logged_ids);
+
+        let wakeup = ApprovalWakeup::with_hooks(
+            APPROVAL_WAKEUP_COOLDOWN,
+            move || *clock_ref.lock().unwrap(),
+            || None,
+            move |_cmd, _req| {
+                launches_ref.fetch_add(1, Ordering::SeqCst);
+            },
+            move |req| {
+                logged_ids_ref.lock().unwrap().push(req.request_id);
+            },
+        );
+
+        assert_eq!(
+            wakeup.trigger(&sample_request(10)),
+            WakeupOutcome::CliInstructionsLogged
+        );
+
+        *clock_now.lock().unwrap() = base + Duration::from_millis(250);
+        assert_eq!(
+            wakeup.trigger(&sample_request(11)),
+            WakeupOutcome::CliInstructionsLogged
+        );
+
+        *clock_now.lock().unwrap() = base + Duration::from_millis(900);
+        assert_eq!(
+            wakeup.trigger(&sample_request(12)),
+            WakeupOutcome::CliInstructionsLogged
+        );
+
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert_eq!(*logged_ids.lock().unwrap(), vec![10, 11, 12]);
     }
 
     #[test]

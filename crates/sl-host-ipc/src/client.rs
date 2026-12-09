@@ -437,7 +437,12 @@ impl HostIpcClient {
         let resp = handle.request(request).await?;
         if let IpcResponsePayload::Snapshot(ref snap) = resp {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.connected {
+            if guard.connected
+                && guard
+                    .active_conn
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &handle))
+            {
                 guard.cached_snapshot = Some(snap.clone());
             }
         }

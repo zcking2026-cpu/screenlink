@@ -434,6 +434,8 @@ async fn long_config_dir_unix_socket_path_stays_within_sun_len() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+
         let base = tempdir().unwrap();
         let deep = base
             .path()
@@ -453,13 +455,47 @@ async fn long_config_dir_unix_socket_path_stays_within_sun_len() {
         .await
         .expect("start HostIpcServer with >120-byte config dir");
 
-        match &server.metadata().endpoint {
+        let sock_path = match &server.metadata().endpoint {
             IpcEndpoint::Unix(p) => {
                 assert!(p.as_os_str().as_encoded_bytes().len() < 96);
                 assert!(p.to_string_lossy().starts_with("/tmp/sl-"));
+                p.clone()
             }
             other => panic!("expected Unix endpoint on unix, got {other:?}"),
+        };
+        let sock_parent = sock_path
+            .parent()
+            .expect("fallback socket must have parent dir")
+            .to_path_buf();
+
+        struct TempDirCleanup(PathBuf);
+        impl Drop for TempDirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
+        let _cleanup = TempDirCleanup(sock_parent.clone());
+
+        let parent_mode = std::fs::symlink_metadata(&sock_parent)
+            .expect("stat fallback socket parent dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700, "fallback socket dir must be 0o700");
+
+        let sock_mode = std::fs::symlink_metadata(&sock_path)
+            .expect("stat fallback unix socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "unix socket must be 0o600");
+
+        let meta_mode = std::fs::symlink_metadata(ipc_metadata_path(&deep))
+            .expect("stat hostd-ipc.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(meta_mode, 0o600, "hostd-ipc.json must be 0o600");
 
         let (conn, _, _, _) = HostIpcConnection::connect(&deep, IpcClientKind::Cli, false)
             .await
@@ -469,6 +505,7 @@ async fn long_config_dir_unix_socket_path_stays_within_sun_len() {
         drop(conn);
         server.shutdown().await;
         runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&sock_parent);
     }
 }
 
@@ -897,4 +934,59 @@ async fn shutdown_does_not_clobber_replacement_metadata_or_socket() {
     );
 
     runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_daemon_rpc_fires_even_when_client_disconnects_immediately() {
+    let dir = tempdir().unwrap();
+    let (runtime, ev_rx) = start_test_host_runtime(dir.path()).await;
+    let (server, mut shutdown_rx) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        None,
+    )
+    .await
+    .expect("start HostIpcServer");
+
+    let meta = server.metadata().clone();
+    let mut stream = connect_raw_endpoint(&meta.endpoint).await;
+    write_ipc_frame(
+        &mut stream,
+        &IpcClientFrame::Auth {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            auth_token: meta.auth_token.clone(),
+            client_kind: IpcClientKind::Cli,
+            subscribe_events: false,
+        },
+    )
+    .await
+    .expect("send auth");
+    let auth_ok: IpcServerFrame = read_ipc_frame(&mut stream)
+        .await
+        .expect("read AuthOk");
+    assert!(matches!(auth_ok, IpcServerFrame::AuthOk { .. }));
+
+    // Send ShutdownDaemon and immediately drop the stream without reading the Ack reply.
+    write_ipc_frame(
+        &mut stream,
+        &IpcClientFrame::Request {
+            req_id: 1,
+            request: IpcRequest::ShutdownDaemon,
+        },
+    )
+    .await
+    .expect("send ShutdownDaemon");
+    drop(stream);
+
+    if !*shutdown_rx.borrow() {
+        tokio::time::timeout(Duration::from_secs(2), shutdown_rx.changed())
+            .await
+            .expect("shutdown watch must trigger even when client disconnects immediately")
+            .expect("shutdown watch sender dropped prematurely");
+    }
+    assert!(*shutdown_rx.borrow());
+
+    runtime.shutdown().await;
+    server.shutdown().await;
 }

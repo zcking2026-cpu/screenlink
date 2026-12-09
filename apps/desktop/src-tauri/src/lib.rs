@@ -56,6 +56,17 @@ fn focus_main_window(app_handle: &tauri::AppHandle) {
     }
 }
 
+fn should_focus_main_window(notif: &HostClientNotification) -> bool {
+    match notif {
+        HostClientNotification::Connected { snapshot, .. }
+        | HostClientNotification::Resynced(snapshot) => !snapshot.pending_approvals.is_empty(),
+        HostClientNotification::Event(HostIpcEvent::Core(ev)) => {
+            matches!(ev.as_ref(), CoreEvent::HostApprovalRequested(_))
+        }
+        _ => false,
+    }
+}
+
 fn should_emit_host_daemon_state(notif: &HostClientNotification) -> bool {
     match notif {
         HostClientNotification::Connected { .. }
@@ -198,15 +209,7 @@ pub fn run() {
                         passive_fallback_deadline = None;
                     }
 
-                    let should_focus = match &notif {
-                        HostClientNotification::Connected { snapshot, .. } => {
-                            !snapshot.pending_approvals.is_empty()
-                        }
-                        HostClientNotification::Event(HostIpcEvent::Core(ev)) => {
-                            matches!(ev.as_ref(), CoreEvent::HostApprovalRequested(_))
-                        }
-                        _ => false,
-                    };
+                    let should_focus = should_focus_main_window(&notif);
                     let emit_daemon_state = should_emit_host_daemon_state(&notif);
 
                     let forwarded_events =
@@ -339,12 +342,77 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use sl_core::{CoreEvent, HostApprovalRequest};
+    use sl_core::{
+        AppPreferences, CoreEvent, HostApprovalRequest, HostDaemonSnapshot, LocalDeviceInfo,
+    };
     use sl_host_ipc::client::HostClientNotification;
     use sl_host_ipc::protocol::HostIpcEvent;
     use sl_protocol::{DeviceId, OsKind, PermissionReport, SessionCloseReason};
 
-    use super::should_emit_host_daemon_state;
+    use super::{should_emit_host_daemon_state, should_focus_main_window};
+
+    #[test]
+    fn should_focus_main_window_triggers_on_connected_resynced_and_approval_events() {
+        let dummy_id = DeviceId::from_bytes([0x22; 32]);
+        let req = HostApprovalRequest {
+            request_id: 9,
+            device_id: dummy_id.clone(),
+            short_code: dummy_id.short_code(),
+            display_name: "Peer".to_string(),
+            os_kind: OsKind::MacOS,
+            remote_ip: "127.0.0.1".to_string(),
+            expires_in_secs: 60,
+            is_trusted_peer: false,
+            has_active_session: false,
+        };
+        let make_snapshot = |pending: Vec<HostApprovalRequest>| HostDaemonSnapshot {
+            local_info: LocalDeviceInfo {
+                device_id: dummy_id.clone(),
+                short_code: dummy_id.short_code(),
+                display_name: "Host".to_string(),
+                os_kind: OsKind::current(),
+                quic_port: 27890,
+                discovery_port: 27891,
+                accepting_connections: true,
+                host_active: true,
+            },
+            permissions: PermissionReport {
+                screen_recording_granted: true,
+                accessibility_granted: true,
+                wayland_host_blocked: false,
+                guidance: None,
+            },
+            preferences: AppPreferences::default(),
+            port_fallback: None,
+            last_elevation_notice: None,
+            active_incoming: None,
+            pending_approvals: pending,
+            trusted_peers: Vec::new(),
+        };
+
+        assert!(!should_focus_main_window(&HostClientNotification::Connected {
+            daemon_pid: 1,
+            binary_version: "0.1.0".to_string(),
+            snapshot: Box::new(make_snapshot(Vec::new())),
+        }));
+        assert!(should_focus_main_window(&HostClientNotification::Connected {
+            daemon_pid: 1,
+            binary_version: "0.1.0".to_string(),
+            snapshot: Box::new(make_snapshot(vec![req.clone()])),
+        }));
+
+        assert!(!should_focus_main_window(&HostClientNotification::Resynced(
+            Box::new(make_snapshot(Vec::new()))
+        )));
+        assert!(should_focus_main_window(&HostClientNotification::Resynced(
+            Box::new(make_snapshot(vec![req.clone()]))
+        )));
+
+        assert!(should_focus_main_window(&HostClientNotification::Event(
+            HostIpcEvent::Core(Box::new(CoreEvent::HostApprovalRequested(req)))
+        )));
+        assert!(!should_focus_main_window(&HostClientNotification::Disconnected));
+    }
 
     #[test]
     fn host_daemon_state_trigger_excludes_unrelated_core_events() {

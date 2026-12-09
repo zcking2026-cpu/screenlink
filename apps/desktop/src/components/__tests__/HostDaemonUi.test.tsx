@@ -537,4 +537,223 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(container.textContent).not.toContain("Existing Controller");
     expect(findButtonByText(container, "启动监听服务")).not.toBeNull();
   });
+
+  it("preferences_view_missing_binary_shows_warning_with_path_and_allows_stop_and_uninstall", async () => {
+    const onInstallHostService = vi.fn(async () => {});
+    const onUninstallHostService = vi.fn(async () => {});
+    const onStartHostService = vi.fn(async () => {});
+    const onStopHostService = vi.fn(async () => {});
+    const onRestartHostService = vi.fn(async () => {});
+
+    const missingBinaryRunningInstalled: HostServiceStatusDto = {
+      daemon_connected: true,
+      daemon_pid: 5150,
+      autostart_installed: true,
+      path_mismatch: true,
+      hostd_binary_found: false,
+      hostd_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      registered_binary_path: "/Old/screenlink-hostd",
+      service_mechanism: "MacOsLaunchAgent",
+      pending_approvals: [],
+      active_incoming: null,
+    };
+
+    const runningTree = mount(
+      <PreferencesView
+        prefs={basePrefs}
+        localInfo={baseLocalInfo}
+        permissions={okPermissions}
+        hostService={missingBinaryRunningInstalled}
+        onUpdatePreferences={noopAsync}
+        onToggleAccepting={noopAsync}
+        onInstallHostService={onInstallHostService}
+        onUninstallHostService={onUninstallHostService}
+        onStartHostService={onStartHostService}
+        onStopHostService={onStopHostService}
+        onRestartHostService={onRestartHostService}
+      />
+    );
+
+    const text = runningTree.container.textContent ?? "";
+    expect(text).toContain("/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd");
+    expect(text).toContain("未检测到同目录 screenlink-hostd 可执行文件");
+
+    const restartBtn = findButtonByText(runningTree.container, "重启服务");
+    expect(restartBtn).not.toBeNull();
+    expect(restartBtn!.disabled).toBe(true);
+
+    const reregisterBtn = findButtonByText(runningTree.container, "重新注册自启路径");
+    expect(reregisterBtn).not.toBeNull();
+    expect(reregisterBtn!.disabled).toBe(true);
+
+    const stopBtn = findButtonByText(runningTree.container, "停止服务");
+    expect(stopBtn).not.toBeNull();
+    expect(stopBtn!.disabled).toBe(false);
+    await clickElement(stopBtn!);
+    expect(onStopHostService).toHaveBeenCalledTimes(1);
+
+    const autostartSwitch = runningTree.container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="登录时自动启动监听服务"]'
+    );
+    expect(autostartSwitch).not.toBeNull();
+    expect(autostartSwitch!.getAttribute("aria-checked")).toBe("true");
+    expect(autostartSwitch!.disabled).toBe(false);
+    await clickElement(autostartSwitch!);
+    expect(onUninstallHostService).toHaveBeenCalledTimes(1);
+    expect(onInstallHostService).not.toHaveBeenCalled();
+
+    runningTree.unmount();
+
+    const missingBinaryStoppedUninstalled: HostServiceStatusDto = {
+      ...missingBinaryRunningInstalled,
+      daemon_connected: false,
+      daemon_pid: null,
+      autostart_installed: false,
+      path_mismatch: false,
+      registered_binary_path: null,
+    };
+
+    const stoppedTree = mount(
+      <PreferencesView
+        prefs={basePrefs}
+        localInfo={{ ...baseLocalInfo, host_active: false }}
+        permissions={okPermissions}
+        hostService={missingBinaryStoppedUninstalled}
+        onUpdatePreferences={noopAsync}
+        onToggleAccepting={noopAsync}
+        onInstallHostService={onInstallHostService}
+        onUninstallHostService={onUninstallHostService}
+        onStartHostService={onStartHostService}
+        onStopHostService={onStopHostService}
+        onRestartHostService={onRestartHostService}
+      />
+    );
+
+    expect(stoppedTree.container.textContent).toContain(
+      "未检测到同目录 screenlink-hostd 可执行文件"
+    );
+    const startBtn = findButtonByText(stoppedTree.container, "启动服务");
+    expect(startBtn).not.toBeNull();
+    expect(startBtn!.disabled).toBe(true);
+
+    const enableSwitch = stoppedTree.container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="登录时自动启动监听服务"]'
+    );
+    expect(enableSwitch).not.toBeNull();
+    expect(enableSwitch!.disabled).toBe(true);
+  });
+
+  it("app_displays_host_service_error_across_tabs_without_duplicates_and_clears_on_external_recovery", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const stoppedStatus: HostServiceStatusDto = {
+      daemon_connected: false,
+      daemon_pid: null,
+      autostart_installed: false,
+      path_mismatch: false,
+      hostd_binary_found: true,
+      hostd_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      registered_binary_path: null,
+      service_mechanism: "MacOsLaunchAgent",
+      pending_approvals: [],
+      active_incoming: null,
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_host_service_status":
+          return stoppedStatus;
+        case "get_local_info":
+          return { ...baseLocalInfo, quic_port: 0, host_active: false, accepting_connections: false };
+        case "get_permissions":
+          return okPermissions;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return basePrefs;
+        case "start_host_service":
+          throw new Error("spawn EACCES");
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Switch to "已信任设备" tab before triggering Sidebar start action.
+    const trustedTabBtn = findButtonByText(container, "已信任设备");
+    expect(trustedTabBtn).not.toBeNull();
+    await clickElement(trustedTabBtn!);
+
+    const startBtn = findButtonByText(container, "启动监听服务");
+    expect(startBtn).not.toBeNull();
+    await clickElement(startBtn!);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Error banner must be visible on "已信任设备" tab.
+    const expectedMsg = "启动监听服务失败：Error: spawn EACCES";
+    const trustedAlerts = container.querySelectorAll('[role="alert"]');
+    expect(trustedAlerts.length).toBe(1);
+    expect(trustedAlerts[0].textContent).toContain(expectedMsg);
+
+    // Also visible on "传输记录" tab.
+    const transfersTabBtn = findButtonByText(container, "传输记录");
+    expect(transfersTabBtn).not.toBeNull();
+    await clickElement(transfersTabBtn!);
+    expect(container.querySelectorAll('[role="alert"]').length).toBe(1);
+    expect(container.textContent).toContain(expectedMsg);
+
+    // On "局域网设备" tab, only a single banner should appear (no duplicate in DeviceListView).
+    const devicesTabBtn = findButtonByText(container, "局域网设备");
+    expect(devicesTabBtn).not.toBeNull();
+    await clickElement(devicesTabBtn!);
+    expect((container.textContent ?? "").split(expectedMsg).length - 1).toBe(1);
+
+    // On "偏好设置" tab, PreferencesView shows the error inline without a duplicate <main> alert.
+    const prefsTabBtn = findButtonByText(container, "偏好设置");
+    expect(prefsTabBtn).not.toBeNull();
+    await clickElement(prefsTabBtn!);
+    expect(container.querySelectorAll('[role="alert"]').length).toBe(0);
+    expect((container.textContent ?? "").split(expectedMsg).length - 1).toBe(1);
+
+    // Switch back to "已信任设备" and dismiss via the banner button.
+    await clickElement(findButtonByText(container, "已信任设备")!);
+    const dismissBtn = findButtonByText(container, "知道了");
+    expect(dismissBtn).not.toBeNull();
+    await clickElement(dismissBtn!);
+    expect(container.querySelectorAll('[role="alert"]').length).toBe(0);
+
+    // Trigger failure once more, then simulate external recovery (daemon_connected -> true).
+    await clickElement(findButtonByText(container, "启动监听服务")!);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(container.querySelectorAll('[role="alert"]').length).toBe(1);
+
+    await act(async () => {
+      emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
+        ...stoppedStatus,
+        daemon_connected: true,
+        daemon_pid: 8888,
+      } satisfies HostServiceStatusDto);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // External recovery clears hostServiceError across all tabs (including PreferencesView).
+    expect(container.querySelectorAll('[role="alert"]').length).toBe(0);
+    expect(container.textContent).not.toContain(expectedMsg);
+
+    await clickElement(findButtonByText(container, "偏好设置")!);
+    expect(container.textContent).not.toContain(expectedMsg);
+  });
 });
