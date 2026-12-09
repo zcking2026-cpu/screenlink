@@ -1,0 +1,30 @@
+[package]
+name = "sl-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sl-protocol = { path = "../sl-protocol" }
+sl-identity = { path = "../sl-identity" }
+sl-transport = { path = "../sl-transport" }
+sl-codec = { path = "../sl-codec" }
+sl-capture = { path = "../sl-capture" }
+sl-input = { path = "../sl-input" }
+sl-clipboard = { path = "../sl-clipboard" }
+sl-transfer = { path = "../sl-transfer" }
+
+bytes.workspace = true
+hex.workspace = true
+lz4_flex = "0.11"
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

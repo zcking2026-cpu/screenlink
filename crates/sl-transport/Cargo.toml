@@ -1,0 +1,20 @@
+[package]
+name = "sl-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sl-protocol = { path = "../sl-protocol" }
+sl-identity = { path = "../sl-identity" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { workspace = true, features = ["net", "sync", "time", "rt", "io-util", "macros"] }
+bytes.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util"] }
+tempfile.workspace = true

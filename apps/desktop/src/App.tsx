@@ -1,0 +1,496 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApprovalSheet } from "./components/ApprovalSheet";
+import { DeviceListView } from "./components/DeviceListView";
+import { PermissionBanner } from "./components/PermissionBanner";
+import { PreferencesView } from "./components/PreferencesView";
+import { RemoteSessionWindow } from "./components/RemoteSessionWindow";
+import { type ActiveIncomingHostSession, type MainTab, Sidebar } from "./components/Sidebar";
+import { TransfersView, isTransferActive } from "./components/TransfersView";
+import { TrustedDevicesView } from "./components/TrustedDevicesView";
+import {
+  type AppPreferences,
+  type BatchSummary,
+  type CoreEvent,
+  type DiscoveredPeerInfo,
+  type HostApprovalDecision,
+  type HostApprovalRequest,
+  type LocalInfoDto,
+  type PermissionReport,
+  type PortFallbackNotice,
+  type TransferProgressEvent,
+  type TrustedPeerInfo,
+  isTauriRuntime,
+  onCoreEvent,
+  tauriApi,
+} from "./lib/tauriApi";
+import { probeWebGl2MaxTextureSize } from "./lib/webglRenderer";
+
+function parseSessionIdFromHash(hash: string): string | null {
+  const match = hash.match(/^#\/session\/([^/?#]+)/);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function applyDocumentTheme(theme: string | undefined): void {
+  const root = document.documentElement;
+  if (theme === "light" || theme === "dark") {
+    root.setAttribute("data-theme", theme);
+  } else {
+    root.removeAttribute("data-theme");
+  }
+}
+
+function MainAppWindow() {
+  const [activeTab, setActiveTab] = useState<MainTab>("devices");
+  const [localInfo, setLocalInfo] = useState<LocalInfoDto | null>(null);
+  const [permissions, setPermissions] = useState<PermissionReport | null>(null);
+  const [prefs, setPrefs] = useState<AppPreferences | null>(null);
+  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeerInfo[]>([]);
+  const [trustedPeers, setTrustedPeers] = useState<TrustedPeerInfo[]>([]);
+  const [approvalQueue, setApprovalQueue] = useState<HostApprovalRequest[]>([]);
+  const [activeIncoming, setActiveIncoming] = useState<ActiveIncomingHostSession | null>(null);
+  const [portFallback, setPortFallback] = useState<PortFallbackNotice | null>(null);
+  const [elevationNotice, setElevationNotice] = useState<string | null>(null);
+  const [transfers, setTransfers] = useState<TransferProgressEvent[]>([]);
+  const [batches, setBatches] = useState<BatchSummary[]>([]);
+  const [connectingTarget, setConnectingTarget] = useState<string | null>(null);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [hostNoticeToast, setHostNoticeToast] = useState<string | null>(null);
+
+  // Probe WebGL2 MAX_TEXTURE_SIZE once on startup
+  const maxTextureSizeRef = useRef<number>(4096);
+  const dismissedPortFallbackKeyRef = useRef<string | null>(null);
+  const dismissedElevationMsgRef = useRef<string | null>(null);
+  useEffect(() => {
+    maxTextureSizeRef.current = probeWebGl2MaxTextureSize();
+  }, []);
+
+  const refreshLocalAndPerms = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const [infoRes, permRes] = await Promise.allSettled([
+      tauriApi.getLocalInfo(),
+      tauriApi.getPermissions(),
+    ]);
+    if (infoRes.status === "fulfilled") {
+      setLocalInfo(infoRes.value);
+      const pf = infoRes.value.port_fallback;
+      if (pf) {
+        const pfKey = `${pf.requested}:${pf.actual}`;
+        if (dismissedPortFallbackKeyRef.current !== pfKey) {
+          setPortFallback(pf);
+        }
+      }
+      const elev = infoRes.value.last_elevation_notice;
+      if (elev && dismissedElevationMsgRef.current !== elev) {
+        setElevationNotice(elev);
+      }
+    }
+    if (permRes.status === "fulfilled") {
+      setPermissions(permRes.value);
+    }
+  }, []);
+
+  const refreshDiscovered = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await tauriApi.listDiscoveredPeers();
+      setDiscoveredPeers(list);
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, []);
+
+  const refreshTrusted = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await tauriApi.listTrustedPeers();
+      setTrustedPeers(list);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  // Initial hydration + periodic LAN peer polling
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+
+    const bootstrap = async () => {
+      await refreshLocalAndPerms();
+      await Promise.all([
+        refreshDiscovered(),
+        refreshTrusted(),
+        tauriApi
+          .getPreferences()
+          .then((p) => {
+            setPrefs(p);
+            applyDocumentTheme(p.theme);
+          })
+          .catch(() => {}),
+      ]);
+    };
+    void bootstrap();
+
+    const timer = window.setInterval(() => {
+      void refreshDiscovered();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [refreshLocalAndPerms, refreshDiscovered, refreshTrusted]);
+
+  // CoreEvent subscription
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const handleEvent = (ev: CoreEvent) => {
+      if (!active) return;
+
+      if ("HostApprovalRequested" in ev) {
+        const req = ev.HostApprovalRequested;
+        setApprovalQueue((prev) =>
+          prev.some((r) => r.request_id === req.request_id) ? prev : [...prev, req]
+        );
+        return;
+      }
+
+      if ("HostApprovalExpired" in ev) {
+        const { request_id } = ev.HostApprovalExpired;
+        setApprovalQueue((prev) => prev.filter((r) => r.request_id !== request_id));
+        return;
+      }
+
+      if ("HostSessionConnected" in ev) {
+        const c = ev.HostSessionConnected;
+        setActiveIncoming({
+          deviceId: c.device_id,
+          displayName: c.display_name,
+          osKind: c.os_kind,
+          remoteIp: c.remote_ip,
+          trusted: c.trusted,
+        });
+        if (c.trusted) {
+          const msg = `「${c.display_name}」已通过信任列表自动连接`;
+          setHostNoticeToast(msg);
+          window.setTimeout(() => {
+            setHostNoticeToast((prev) => (prev === msg ? null : prev));
+          }, 4200);
+        }
+        void refreshTrusted();
+        return;
+      }
+
+      if ("HostSessionDisconnected" in ev) {
+        setActiveIncoming(null);
+        return;
+      }
+
+      if ("HostPortFallback" in ev) {
+        const pf = ev.HostPortFallback;
+        const pfKey = `${pf.requested}:${pf.actual}`;
+        if (dismissedPortFallbackKeyRef.current !== pfKey) {
+          setPortFallback(pf);
+        }
+        void refreshLocalAndPerms();
+        return;
+      }
+
+      if ("InputElevationRequired" in ev) {
+        const msg = ev.InputElevationRequired.message;
+        if (dismissedElevationMsgRef.current !== msg) {
+          setElevationNotice(msg);
+        }
+        return;
+      }
+
+      if ("PermissionStatusChanged" in ev) {
+        setPermissions(ev.PermissionStatusChanged.report);
+        void refreshLocalAndPerms();
+        return;
+      }
+
+      if ("TrustedPeersChanged" in ev) {
+        setTrustedPeers(ev.TrustedPeersChanged);
+        void refreshDiscovered();
+        return;
+      }
+
+      if ("TransferProgress" in ev) {
+        const prog = ev.TransferProgress;
+        setTransfers((prev) => {
+          const idx = prev.findIndex(
+            (t) =>
+              t.transfer_id === prog.transfer_id &&
+              t.direction === prog.direction &&
+              t.session_id === prog.session_id
+          );
+          if (idx === -1) return [prog, ...prev].slice(0, 120);
+          const next = [...prev];
+          next[idx] = prog;
+          return next;
+        });
+        return;
+      }
+
+      if ("BatchCompleted" in ev) {
+        setBatches((prev) => [ev.BatchCompleted, ...prev].slice(0, 40));
+      }
+    };
+
+    void onCoreEvent(handleEvent).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [refreshLocalAndPerms, refreshTrusted, refreshDiscovered]);
+
+  // Actions
+  const handleToggleAccepting = async (next: boolean) => {
+    try {
+      await tauriApi.setAcceptingConnections(next);
+      await refreshLocalAndPerms();
+    } catch (err) {
+      setConnectError(String(err));
+    }
+  };
+
+  const handleDisconnectIncoming = async () => {
+    try {
+      await tauriApi.disconnectActiveHostSession();
+      setActiveIncoming(null);
+    } catch (err) {
+      setConnectError(String(err));
+    }
+  };
+
+  const handleOpenPermissionSettings = async () => {
+    try {
+      await tauriApi.openPermissionSettings();
+    } catch (err) {
+      setConnectError(String(err));
+    }
+  };
+
+  const handleRecheckPermissions = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const report = await tauriApi.recheckPermissions();
+      setPermissions(report);
+      await refreshLocalAndPerms();
+    } catch (err) {
+      setConnectError(String(err));
+    }
+  }, [refreshLocalAndPerms]);
+
+  const handleConnectDiscovered = async (peer: DiscoveredPeerInfo) => {
+    setConnectingTarget(peer.addr);
+    setConnectError(null);
+    try {
+      await tauriApi.connectDiscoveredPeer(
+        peer.device_id_prefix_hex,
+        peer.addr,
+        maxTextureSizeRef.current
+      );
+    } catch (err) {
+      setConnectError(`连接「${peer.display_name}」失败：${String(err)}`);
+    } finally {
+      setConnectingTarget(null);
+    }
+  };
+
+  const handleConnectManual = async (addr: string) => {
+    setConnectingTarget(addr);
+    setConnectError(null);
+    try {
+      await tauriApi.connectManualPeer(addr, maxTextureSizeRef.current);
+    } catch (err) {
+      setConnectError(`连接 ${addr} 失败：${String(err)}`);
+    } finally {
+      setConnectingTarget(null);
+    }
+  };
+
+  const handleRevokeTrusted = async (deviceId: string) => {
+    try {
+      await tauriApi.revokeTrustedPeer(deviceId);
+      await Promise.all([refreshTrusted(), refreshDiscovered()]);
+    } catch (err) {
+      setConnectError(`撤销信任失败：${String(err)}`);
+    }
+  };
+
+  const handleApprovalDecision = async (requestId: number, decision: HostApprovalDecision) => {
+    try {
+      await tauriApi.submitHostApproval(requestId, decision);
+    } finally {
+      setApprovalQueue((prev) => prev.filter((r) => r.request_id !== requestId));
+    }
+  };
+
+  const handleUpdatePreferences = async (next: AppPreferences) => {
+    const prevTheme = prefs?.theme;
+    applyDocumentTheme(next.theme);
+    try {
+      await tauriApi.updatePreferences(next);
+      setPrefs(next);
+      await refreshLocalAndPerms();
+    } catch (err) {
+      applyDocumentTheme(prevTheme);
+      throw err;
+    }
+  };
+
+  const handleCancelTransfer = async (sessionId: string, transferId: number) => {
+    try {
+      await tauriApi.cancelTransfer(sessionId, transferId);
+    } catch {
+      // Ignore if transfer already finished
+    }
+  };
+
+  const handleClearFinishedTransfers = () => {
+    setTransfers((prev) => prev.filter((t) => isTransferActive(t.state)));
+    setBatches([]);
+  };
+
+  const activeTransferCount = transfers.filter((t) => isTransferActive(t.state)).length;
+  const currentApproval = approvalQueue[0] ?? null;
+
+  return (
+    <div className="flex h-full w-full overflow-hidden bg-[var(--sl-canvas)]">
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        localInfo={localInfo}
+        permissions={permissions}
+        activeIncoming={activeIncoming}
+        activeTransferCount={activeTransferCount}
+        trustedCount={trustedPeers.length}
+        discoveredCount={discoveredPeers.length}
+        onToggleAccepting={handleToggleAccepting}
+        onDisconnectIncoming={handleDisconnectIncoming}
+      />
+
+      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        <PermissionBanner
+          permissions={permissions}
+          osKind={localInfo?.os_kind ?? null}
+          portFallback={portFallback}
+          elevationNotice={elevationNotice}
+          onOpenSettings={handleOpenPermissionSettings}
+          onRecheckPermissions={handleRecheckPermissions}
+          onDismissPortFallback={() => {
+            if (portFallback) {
+              dismissedPortFallbackKeyRef.current = `${portFallback.requested}:${portFallback.actual}`;
+            }
+            setPortFallback(null);
+          }}
+          onDismissElevationNotice={() => {
+            if (elevationNotice) {
+              dismissedElevationMsgRef.current = elevationNotice;
+            }
+            setElevationNotice(null);
+          }}
+        />
+
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {activeTab === "devices" && (
+            <DeviceListView
+              peers={discoveredPeers}
+              connectingTarget={connectingTarget}
+              errorMessage={connectError}
+              onRefresh={refreshDiscovered}
+              onConnectDiscovered={handleConnectDiscovered}
+              onConnectManual={handleConnectManual}
+              onClearError={() => setConnectError(null)}
+            />
+          )}
+
+          {activeTab === "trusted" && (
+            <TrustedDevicesView
+              trustedPeers={trustedPeers}
+              onRevoke={handleRevokeTrusted}
+            />
+          )}
+
+          {activeTab === "transfers" && (
+            <TransfersView
+              transfers={transfers}
+              batches={batches}
+              onCancelTransfer={handleCancelTransfer}
+              onClearFinished={handleClearFinishedTransfers}
+            />
+          )}
+
+          {activeTab === "preferences" && (
+            <PreferencesView
+              prefs={prefs}
+              localInfo={localInfo}
+              permissions={permissions}
+              onUpdatePreferences={handleUpdatePreferences}
+              onToggleAccepting={handleToggleAccepting}
+            />
+          )}
+        </div>
+
+        {/* Non-blocking trusted auto-connect toast */}
+        {hostNoticeToast && (
+          <div className="pointer-events-none fixed bottom-4 right-5 z-40">
+            <div className="sl-hud-capsule flex items-center gap-2 px-4 py-2 text-[12.5px] font-medium text-white">
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: "var(--sl-green)" }}
+              />
+              <span>{hostNoticeToast}</span>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Incoming Host Approval Modal Sheet */}
+      {currentApproval && (
+        <ApprovalSheet request={currentApproval} onDecide={handleApprovalDecision} />
+      )}
+    </div>
+  );
+}
+
+export function App() {
+  const [sessionId, setSessionId] = useState<string | null>(() =>
+    parseSessionIdFromHash(window.location.hash)
+  );
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setSessionId(parseSessionIdFromHash(window.location.hash));
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  // Sync theme in standalone session windows too so drawer & verify sheets match user preference
+  useEffect(() => {
+    if (!sessionId || !isTauriRuntime()) return;
+    void tauriApi
+      .getPreferences()
+      .then((p) => applyDocumentTheme(p.theme))
+      .catch(() => {});
+  }, [sessionId]);
+
+  if (sessionId) {
+    return <RemoteSessionWindow sessionId={sessionId} />;
+  }
+
+  return <MainAppWindow />;
+}
+
+export default App;

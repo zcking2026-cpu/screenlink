@@ -1,0 +1,23 @@
+[package]
+name = "sl-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sl-protocol = { path = "../sl-protocol" }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+x509-parser = "0.16"
+time = "0.3"
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+hex.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile.workspace = true
