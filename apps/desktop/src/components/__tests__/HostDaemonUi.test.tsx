@@ -1056,4 +1056,145 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     ).toBeNull();
     expect(secondTree.container.textContent).not.toContain("Stale Controller 88");
   });
+
+  it("preferences_view_deferred_directory_pickers_preserve_concurrent_remote_root_removal", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const initialPrefs: AppPreferences = {
+      ...basePrefs,
+      allowed_roots: ["/shared/keep", "/shared/removed-by-peer"],
+      receive_dir: "/shared/keep/rx",
+      quic_port: 27890,
+    };
+    const peerRemovedPrefs: AppPreferences = {
+      ...initialPrefs,
+      allowed_roots: ["/shared/keep"],
+      quic_port: 29444,
+    };
+    const connectedStatus: HostServiceStatusDto = {
+      daemon_connected: true,
+      daemon_pid: 6161,
+      autostart_installed: true,
+      path_mismatch: false,
+      hostd_binary_found: true,
+      hostd_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      registered_binary_path: "/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd",
+      service_mechanism: "MacOsLaunchAgent",
+      pending_approvals: [],
+      active_incoming: null,
+      preferences: initialPrefs,
+    };
+
+    const makeDeferredLocal = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const deferredReceivePick = makeDeferredLocal<string | null>();
+    const deferredAddRootPick = makeDeferredLocal<string | null>();
+    const savedPrefsPayloads: AppPreferences[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "get_host_service_status":
+          return connectedStatus;
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return initialPrefs;
+        case "pick_directory":
+          if (args?.title === "选择默认文件接收目录") {
+            return deferredReceivePick.promise;
+          }
+          return deferredAddRootPick.promise;
+        case "update_preferences":
+          savedPrefsPayloads.push(args?.prefs as AppPreferences);
+          return undefined;
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    // Open Preferences tab
+    const prefsNavBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("偏好设置")
+    );
+    expect(prefsNavBtn).toBeDefined();
+    await act(async () => {
+      prefsNavBtn?.click();
+    });
+    await flushAsync();
+
+    // Start the receive-dir picker (stays pending while another client removes a sharing root)
+    const changeReceiveBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("更改目录")
+    );
+    expect(changeReceiveBtn).toBeDefined();
+    await act(async () => {
+      changeReceiveBtn?.click();
+    });
+
+    // Another client removes "/shared/removed-by-peer" and changes quic_port while picker is open
+    await act(async () => {
+      emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
+        ...connectedStatus,
+        preferences: peerRemovedPrefs,
+      } satisfies HostServiceStatusDto);
+    });
+    await flushAsync();
+
+    // Now resolve receive-dir picker — outgoing save MUST keep "/shared/removed-by-peer" removed!
+    await act(async () => {
+      deferredReceivePick.resolve("/shared/new-rx");
+    });
+    await flushAsync();
+
+    expect(savedPrefsPayloads).toHaveLength(1);
+    expect(savedPrefsPayloads[0].receive_dir).toBe("/shared/new-rx");
+    expect(savedPrefsPayloads[0].allowed_roots).toEqual(["/shared/keep"]);
+    expect(savedPrefsPayloads[0].quic_port).toBe(29444);
+
+    // Also verify deferred "添加目录" picker merges onto the latest snapshot after another remote removal
+    const addRootBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("添加目录")
+    );
+    expect(addRootBtn).toBeDefined();
+    await act(async () => {
+      addRootBtn?.click();
+    });
+
+    const afterSecondPeerEdit: AppPreferences = {
+      ...savedPrefsPayloads[0],
+      allowed_roots: ["/shared/only-latest"],
+    };
+    await act(async () => {
+      emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
+        ...connectedStatus,
+        preferences: afterSecondPeerEdit,
+      } satisfies HostServiceStatusDto);
+    });
+    await flushAsync();
+
+    await act(async () => {
+      deferredAddRootPick.resolve("/shared/added");
+    });
+    await flushAsync();
+
+    expect(savedPrefsPayloads).toHaveLength(2);
+    expect(savedPrefsPayloads[1].allowed_roots).toEqual(["/shared/only-latest", "/shared/added"]);
+    expect(savedPrefsPayloads[1].receive_dir).toBe("/shared/new-rx");
+    expect(savedPrefsPayloads[1].quic_port).toBe(29444);
+  });
 });

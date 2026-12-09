@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type AppPreferences,
   type HostServiceStatusDto,
@@ -58,9 +58,12 @@ export function PreferencesView({
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const latestPrefsRef = useRef<AppPreferences | null>(prefs ?? draft);
+  latestPrefsRef.current = prefs ?? draft;
 
   useEffect(() => {
     if (prefs) {
+      latestPrefsRef.current = prefs;
       setDraft(prefs);
       setQuicPortText(String(prefs.quic_port));
     }
@@ -75,7 +78,7 @@ export function PreferencesView({
   }
 
   const persist = async (next: AppPreferences) => {
-    const previous = prefs ?? draft;
+    const previous = latestPrefsRef.current ?? draft;
     setDraft(next);
     setQuicPortText(String(next.quic_port));
     setSaving(true);
@@ -85,12 +88,13 @@ export function PreferencesView({
       setSavedToast(true);
       window.setTimeout(() => setSavedToast(false), 1400);
     } catch (err) {
-      // Roll back draft & theme on persistence failure
-      setDraft(previous);
-      setQuicPortText(String(previous.quic_port));
+      // Roll back draft & theme to the latest authoritative preferences on persistence failure
+      const rollback = latestPrefsRef.current ?? previous;
+      setDraft(rollback);
+      setQuicPortText(String(rollback.quic_port));
       const root = document.documentElement;
-      if (previous.theme === "light" || previous.theme === "dark") {
-        root.setAttribute("data-theme", previous.theme);
+      if (rollback.theme === "light" || rollback.theme === "dark") {
+        root.setAttribute("data-theme", rollback.theme);
       } else {
         root.removeAttribute("data-theme");
       }
@@ -104,10 +108,11 @@ export function PreferencesView({
     try {
       const picked = await tauriApi.pickDirectory("选择要共享的根目录");
       if (!picked) return;
-      if (draft.allowed_roots.includes(picked)) return;
+      const base = latestPrefsRef.current ?? draft;
+      if (base.allowed_roots.includes(picked)) return;
       await persist({
-        ...draft,
-        allowed_roots: [...draft.allowed_roots, picked],
+        ...base,
+        allowed_roots: [...base.allowed_roots, picked],
       });
     } catch (err) {
       setError(String(err));
@@ -115,13 +120,14 @@ export function PreferencesView({
   };
 
   const handleRemoveAllowedRoot = async (root: string) => {
-    if (draft.allowed_roots.length <= 1) {
+    const base = latestPrefsRef.current ?? draft;
+    if (base.allowed_roots.length <= 1) {
       setError("至少需保留一个共享根目录。");
       return;
     }
     await persist({
-      ...draft,
-      allowed_roots: draft.allowed_roots.filter((r) => r !== root),
+      ...base,
+      allowed_roots: base.allowed_roots.filter((r) => r !== root),
     });
   };
 
@@ -129,8 +135,9 @@ export function PreferencesView({
     try {
       const picked = await tauriApi.pickDirectory("选择默认文件接收目录");
       if (!picked) return;
+      const base = latestPrefsRef.current ?? draft;
       await persist({
-        ...draft,
+        ...base,
         receive_dir: picked,
       });
     } catch (err) {
