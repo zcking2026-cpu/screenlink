@@ -2,6 +2,7 @@ pub mod client;
 pub mod paths;
 pub mod protocol;
 pub mod server;
+pub mod service;
 
 pub use client::{
     HostClientNotification, HostIpcClient, HostIpcConnection, HostIpcStreamItem,
@@ -19,6 +20,7 @@ pub use protocol::{
     IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES,
 };
 pub use server::{ApprovalWakeupHook, HostIpcServer};
+pub use service::{ServiceManager, ServiceMechanism, ServiceStatus};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostIpcError {

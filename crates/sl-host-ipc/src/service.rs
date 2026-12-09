@@ -1,0 +1,2100 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::client::HostIpcConnection;
+use crate::paths::{default_config_dir, ipc_metadata_path};
+use crate::protocol::{read_ipc_metadata, IpcClientKind, IpcRequest};
+use crate::HostIpcError;
+
+pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.screenlink.hostd";
+pub const WINDOWS_RUN_VALUE_NAME: &str = "ScreenLinkHost";
+pub const LINUX_SYSTEMD_UNIT_NAME: &str = "screenlink-hostd.service";
+
+#[cfg(target_os = "linux")]
+const LINUX_XDG_DESKTOP_NAME: &str = "screenlink-hostd.desktop";
+#[cfg(windows)]
+const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const DAEMON_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceMechanism {
+    MacOsLaunchAgent,
+    WindowsRegistryRun,
+    LinuxSystemdUser,
+    LinuxXdgAutostart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub mechanism: ServiceMechanism,
+    pub autostart_installed: bool,
+    pub registered_binary_path: Option<PathBuf>,
+    pub expected_binary_path: Option<PathBuf>,
+    pub path_mismatch: bool,
+    pub daemon_running: bool,
+    pub daemon_pid: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceManager {
+    config_dir: PathBuf,
+    hostd_binary: Option<PathBuf>,
+}
+
+impl ServiceManager {
+    pub fn new(config_dir: PathBuf, hostd_binary: Option<PathBuf>) -> Self {
+        Self {
+            config_dir,
+            hostd_binary,
+        }
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn expected_binary_path(&self) -> Option<&Path> {
+        self.hostd_binary.as_deref()
+    }
+
+    pub async fn status(&self) -> ServiceStatus {
+        let (daemon_running, daemon_pid) = self.probe_daemon().await;
+        let expected_binary_path = self.hostd_binary.clone();
+
+        let (mechanism, autostart_installed, registered_binary_path) =
+            platform::inspect_autostart().await;
+
+        let path_mismatch = detect_path_mismatch(
+            registered_binary_path.as_deref(),
+            expected_binary_path.as_deref(),
+        );
+
+        ServiceStatus {
+            mechanism,
+            autostart_installed,
+            registered_binary_path,
+            expected_binary_path,
+            path_mismatch,
+            daemon_running,
+            daemon_pid,
+        }
+    }
+
+    pub async fn install(&self) -> Result<ServiceStatus, HostIpcError> {
+        platform::install(self).await
+    }
+
+    pub async fn uninstall(&self) -> Result<ServiceStatus, HostIpcError> {
+        platform::uninstall(self).await
+    }
+
+    pub async fn start(&self) -> Result<ServiceStatus, HostIpcError> {
+        platform::start(self).await
+    }
+
+    pub async fn stop(&self) -> Result<ServiceStatus, HostIpcError> {
+        platform::stop(self).await
+    }
+
+    pub async fn restart(&self) -> Result<ServiceStatus, HostIpcError> {
+        self.stop().await?;
+        self.start().await
+    }
+
+    fn effective_custom_config_dir(&self) -> Option<&Path> {
+        let default_dir = default_config_dir();
+        if paths_equal(&self.config_dir, &default_dir) {
+            None
+        } else {
+            Some(self.config_dir.as_path())
+        }
+    }
+
+    fn require_expected_binary(&self) -> Result<&Path, HostIpcError> {
+        let bin = self.hostd_binary.as_deref().ok_or_else(|| {
+            HostIpcError::Service(
+                "screenlink-hostd binary path is not configured or could not be found".to_string(),
+            )
+        })?;
+        if !bin.is_file() {
+            return Err(HostIpcError::Service(format!(
+                "screenlink-hostd binary not found at {}",
+                bin.display()
+            )));
+        }
+        Ok(bin)
+    }
+
+    async fn probe_daemon(&self) -> (bool, Option<u32>) {
+        let connect_fut = HostIpcConnection::connect(&self.config_dir, IpcClientKind::Cli, false);
+        match tokio::time::timeout(DAEMON_PROBE_TIMEOUT, connect_fut).await {
+            Ok(Ok((conn, _snapshot, daemon_pid, _version))) => {
+                conn.close();
+                (true, Some(daemon_pid))
+            }
+            Ok(Err(_)) | Err(_) => (false, None),
+        }
+    }
+
+    async fn wait_for_daemon_ready(&self) -> Result<u32, HostIpcError> {
+        let deadline = tokio::time::Instant::now() + DAEMON_WAIT_TIMEOUT;
+        loop {
+            if let (true, Some(pid)) = self.probe_daemon().await {
+                return Ok(pid);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(HostIpcError::Service(format!(
+                    "host daemon did not become reachable over IPC within {} ms",
+                    DAEMON_WAIT_TIMEOUT.as_millis()
+                )));
+            }
+            tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn wait_for_daemon_stopped(&self) -> Result<(), HostIpcError> {
+        let deadline = tokio::time::Instant::now() + DAEMON_WAIT_TIMEOUT;
+        loop {
+            let (running, _) = self.probe_daemon().await;
+            if !running {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(HostIpcError::Service(format!(
+                    "host daemon did not stop within {} ms",
+                    DAEMON_WAIT_TIMEOUT.as_millis()
+                )));
+            }
+            tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn stop_daemon_via_ipc(&self) -> Result<(), HostIpcError> {
+        match read_ipc_metadata(&ipc_metadata_path(&self.config_dir)) {
+            Ok(_) => {}
+            Err(HostIpcError::NotRunning) => return Ok(()),
+            Err(err) => {
+                warn!(%err, "ignoring unreadable IPC metadata while stopping daemon");
+                return Ok(());
+            }
+        }
+
+        let connect_fut = HostIpcConnection::connect(&self.config_dir, IpcClientKind::Cli, false);
+        let conn = match tokio::time::timeout(DAEMON_PROBE_TIMEOUT, connect_fut).await {
+            Ok(Ok((conn, _snapshot, _pid, _version))) => conn,
+            Ok(Err(HostIpcError::NotRunning)) => return Ok(()),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Err(HostIpcError::Timeout),
+        };
+
+        let req_res = tokio::time::timeout(
+            DAEMON_WAIT_TIMEOUT,
+            conn.request(IpcRequest::ShutdownDaemon),
+        )
+        .await;
+        conn.close();
+
+        match req_res {
+            Ok(Ok(_)) | Ok(Err(HostIpcError::Disconnected)) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Err(HostIpcError::Timeout),
+        }
+
+        self.wait_for_daemon_stopped().await
+    }
+}
+
+/// Renders a macOS user-session Aqua `LaunchAgent` plist for `screenlink-hostd`.
+pub fn render_macos_launch_agent_plist(
+    binary_path: &Path,
+    config_dir: Option<&Path>,
+    log_path: &Path,
+) -> String {
+    let bin = xml_escape(&binary_path.to_string_lossy());
+    let log = xml_escape(&log_path.to_string_lossy());
+
+    let mut args_xml = format!(
+        "        <string>{bin}</string>\n        <string>run</string>\n"
+    );
+    if let Some(dir) = config_dir {
+        let escaped_dir = xml_escape(&dir.to_string_lossy());
+        args_xml.push_str("        <string>--config-dir</string>\n");
+        args_xml.push_str(&format!("        <string>{escaped_dir}</string>\n"));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{args_xml}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Extracts the first `ProgramArguments` string (the daemon binary path) from a macOS LaunchAgent plist.
+pub fn parse_macos_plist_binary_path(plist_xml: &str) -> Option<PathBuf> {
+    let key_tag = "<key>ProgramArguments</key>";
+    let key_idx = plist_xml.find(key_tag)?;
+    let after_key = &plist_xml[key_idx + key_tag.len()..];
+
+    let array_open = "<array>";
+    let array_idx = after_key.find(array_open)?;
+    // Ensure we didn't skip past another <key> (e.g., if ProgramArguments had <array/>).
+    if after_key
+        .find("<key>")
+        .is_some_and(|next_key_idx| next_key_idx < array_idx)
+    {
+        return None;
+    }
+
+    let after_array = &after_key[array_idx + array_open.len()..];
+    let array_end = after_array.find("</array>")?;
+    let array_body = &after_array[..array_end];
+
+    let str_open = "<string>";
+    let str_start = array_body.find(str_open)?;
+    let after_str = &array_body[str_start + str_open.len()..];
+    let str_end = after_str.find("</string>")?;
+
+    let unescaped = xml_unescape(&after_str[..str_end]);
+    if unescaped.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(unescaped))
+    }
+}
+
+/// Formats the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` command string for `screenlink-hostd`.
+pub fn format_windows_run_command(binary_path: &Path, config_dir: Option<&Path>) -> String {
+    let bin = quote_windows_arg(&binary_path.to_string_lossy());
+    match config_dir {
+        Some(dir) => {
+            let quoted_dir = quote_windows_arg(&dir.to_string_lossy());
+            format!("{bin} run --config-dir {quoted_dir}")
+        }
+        None => format!("{bin} run"),
+    }
+}
+
+/// Extracts `argv[0]` (the daemon binary path) from a Windows `Run` command string.
+pub fn parse_windows_run_binary_path(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let raw = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        let end = trimmed.find([' ', '\t']).unwrap_or(trimmed.len());
+        &trimmed[..end]
+    };
+
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+/// Renders a Linux `systemd --user` service unit for `screenlink-hostd`.
+pub fn render_linux_systemd_unit(binary_path: &Path, config_dir: Option<&Path>) -> String {
+    let bin = quote_systemd_arg(&binary_path.to_string_lossy());
+    let exec_start = match config_dir {
+        Some(dir) => {
+            let quoted_dir = quote_systemd_arg(&dir.to_string_lossy());
+            format!("{bin} run --config-dir {quoted_dir}")
+        }
+        None => format!("{bin} run"),
+    };
+
+    format!(
+        "[Unit]\n\
+Description=ScreenLink Host Daemon\n\
+After=graphical-session.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={exec_start}\n\
+PassEnvironment=DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR\n\
+Restart=on-failure\n\
+RestartSec=2\n\
+\n\
+[Install]\n\
+WantedBy=graphical-session.target default.target\n"
+    )
+}
+
+/// Extracts the executable binary path from the active `ExecStart=` directive of a systemd unit.
+pub fn parse_linux_systemd_exec_start(unit_text: &str) -> Option<PathBuf> {
+    let has_sections = unit_text.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with('[') && t.ends_with(']')
+    });
+    let mut in_service = !has_sections;
+    let mut last_exec: Option<PathBuf> = None;
+
+    for line in unit_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_service = trimmed == "[Service]";
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim() == "ExecStart" {
+                let value = value.trim();
+                if value.is_empty() {
+                    last_exec = None;
+                } else {
+                    last_exec = parse_systemd_first_arg(value).map(PathBuf::from);
+                }
+            }
+        }
+    }
+
+    last_exec
+}
+
+/// Renders an XDG autostart `.desktop` entry for `screenlink-hostd`.
+pub fn render_linux_xdg_autostart_desktop(binary_path: &Path, config_dir: Option<&Path>) -> String {
+    let bin = quote_xdg_exec_arg(&binary_path.to_string_lossy());
+    let raw_exec = match config_dir {
+        Some(dir) => {
+            let quoted_dir = quote_xdg_exec_arg(&dir.to_string_lossy());
+            format!("{bin} run --config-dir {quoted_dir}")
+        }
+        None => format!("{bin} run"),
+    };
+    let escaped_exec = escape_desktop_string(&raw_exec);
+
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=ScreenLink Host Daemon\n\
+Comment=ScreenLink background host daemon\n\
+Exec={escaped_exec}\n\
+Terminal=false\n\
+X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// Extracts the executable binary path from the `Exec=` entry of an XDG `.desktop` file.
+pub fn parse_linux_xdg_exec_binary_path(desktop_text: &str) -> Option<PathBuf> {
+    let has_sections = desktop_text.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with('[') && t.ends_with(']')
+    });
+    let mut in_desktop_entry = !has_sections;
+
+    for line in desktop_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim() == "Exec" {
+                let unescaped_line = unescape_desktop_string(value.trim());
+                let arg0 = parse_xdg_exec_first_arg(&unescaped_line)?;
+                let unescaped_pct = unescape_double_percent(&arg0);
+                if unescaped_pct.is_empty() {
+                    return None;
+                }
+                return Some(PathBuf::from(unescaped_pct));
+            }
+        }
+    }
+
+    None
+}
+
+/// Returns `true` when both registered and expected paths are known and point to different binaries.
+///
+/// Comparison is case-insensitive and separator-normalized on Windows, and exact (or canonicalized
+/// when both paths exist on disk) on Unix.
+pub fn detect_path_mismatch(registered: Option<&Path>, expected: Option<&Path>) -> bool {
+    match (registered, expected) {
+        (Some(reg), Some(exp)) => !paths_equal(reg, exp),
+        _ => false,
+    }
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let (resolved_a, resolved_b) = match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => (ca, cb),
+        _ => (a.to_path_buf(), b.to_path_buf()),
+    };
+
+    #[cfg(windows)]
+    {
+        normalize_windows_path(&resolved_a) == normalize_windows_path(&resolved_b)
+    }
+
+    #[cfg(not(windows))]
+    {
+        resolved_a == resolved_b
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    let mut normalized = stripped.replace('/', r"\");
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized.to_lowercase()
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        let semi = after_amp
+            .find(';')
+            .filter(|&idx| idx <= 16);
+
+        if let Some(semi_idx) = semi {
+            let entity = &after_amp[..semi_idx];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi_idx + 1..];
+                continue;
+            }
+        }
+
+        out.push('&');
+        rest = after_amp;
+    }
+
+    out.push_str(rest);
+    out
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn quote_systemd_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | ';' | '#'));
+
+    if !needs_quotes {
+        return arg.replace('%', "%%");
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn parse_systemd_first_arg(value: &str) -> Option<String> {
+    let mut s = value.trim_start();
+    // Strip optional systemd ExecStart special prefixes (@, -, :, +, !) before the executable.
+    while let Some(first) = s.chars().next() {
+        if matches!(first, '@' | '-' | ':' | '+' | '!') {
+            s = &s[first.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    let raw = match first {
+        '"' | '\'' => {
+            let quote = first;
+            let mut out = String::new();
+            let mut escaped = false;
+            let mut closed = false;
+            for ch in chars {
+                if escaped {
+                    match ch {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    closed = true;
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            out
+        }
+        _ => {
+            let mut out = String::new();
+            let mut escaped = first == '\\';
+            if !escaped {
+                out.push(first);
+            }
+            for ch in chars {
+                if escaped {
+                    match ch {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch.is_ascii_whitespace() {
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            if escaped {
+                out.push('\\');
+            }
+            out
+        }
+    };
+
+    let unescaped = unescape_double_percent(&raw);
+    if unescaped.is_empty() {
+        None
+    } else {
+        Some(unescaped)
+    }
+}
+
+fn quote_xdg_exec_arg(arg: &str) -> String {
+    let pct_escaped = arg.replace('%', "%%");
+    let needs_quotes = pct_escaped.is_empty()
+        || pct_escaped.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t'
+                    | '\n'
+                    | '\r'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+        });
+
+    if !needs_quotes {
+        return pct_escaped;
+    }
+
+    let mut out = String::with_capacity(pct_escaped.len() + 4);
+    out.push('"');
+    for ch in pct_escaped.chars() {
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn escape_desktop_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_desktop_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_xdg_exec_first_arg(exec_line: &str) -> Option<String> {
+    let s = exec_line.trim_start_matches([' ', '\t']);
+    if s.is_empty() {
+        return None;
+    }
+
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    if first == '"' {
+        let mut out = String::new();
+        let mut escaped = false;
+        let mut closed = false;
+        for ch in chars {
+            if escaped {
+                if matches!(ch, '"' | '`' | '$' | '\\') {
+                    out.push(ch);
+                } else {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                closed = true;
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        Some(out)
+    } else {
+        let mut out = String::new();
+        let mut escaped = first == '\\';
+        if !escaped {
+            out.push(first);
+        }
+        for ch in chars {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if matches!(ch, ' ' | '\t') {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        if escaped {
+            out.push('\\');
+        }
+        Some(out)
+    }
+}
+
+fn unescape_double_percent(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' && chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix_common {
+    use std::ffi::OsString;
+    use std::fs::{OpenOptions, Permissions};
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+
+    use crate::HostIpcError;
+
+    const MAX_TEMP_CREATE_ATTEMPTS: usize = 16;
+
+    pub async fn run_command_output(
+        program: &'static str,
+        args: Vec<OsString>,
+    ) -> Result<Output, HostIpcError> {
+        tokio::task::spawn_blocking(move || {
+            Command::new(program)
+                .args(&args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|err| {
+                    HostIpcError::Service(format!("failed to execute `{program}`: {err}"))
+                })
+        })
+        .await
+        .map_err(|err| HostIpcError::Service(format!("command task failed: {err}")))?
+    }
+
+    pub async fn run_command_checked(
+        program: &'static str,
+        args: Vec<OsString>,
+    ) -> Result<(), HostIpcError> {
+        let args_display = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let output = run_command_output(program, args).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        Err(HostIpcError::Service(format!(
+            "`{program} {args_display}` failed: {detail}"
+        )))
+    }
+
+    pub fn spawn_detached(
+        binary: &Path,
+        custom_config_dir: Option<&Path>,
+    ) -> Result<(), HostIpcError> {
+        let mut cmd = Command::new(binary);
+        cmd.arg("run");
+        if let Some(dir) = custom_config_dir {
+            cmd.arg("--config-dir").arg(dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().map_err(|err| {
+            HostIpcError::Service(format!(
+                "failed to spawn host daemon {}: {err}",
+                binary.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    pub fn write_text_file_atomic(path: &Path, content: &str) -> Result<(), HostIpcError> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = parent {
+            std::fs::create_dir_all(dir)?;
+        }
+
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("service-file");
+        let pid = std::process::id();
+
+        let (mut tmp_file, tmp_path) = {
+            let mut created = None;
+            for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+                let suffix = hex::encode(rand::random::<[u8; 8]>());
+                let tmp_name = format!(".{base_name}.{pid}.{suffix}.tmp");
+                let candidate = match parent {
+                    Some(dir) => dir.join(tmp_name),
+                    None => PathBuf::from(tmp_name),
+                };
+
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .open(&candidate)
+                {
+                    Ok(file) => {
+                        created = Some((file, candidate));
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            created.ok_or_else(|| {
+                HostIpcError::Io(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "failed to allocate temporary service configuration file",
+                ))
+            })?
+        };
+
+        let write_res = (|| -> Result<(), HostIpcError> {
+            tmp_file.set_permissions(Permissions::from_mode(0o644))?;
+            tmp_file.write_all(content.as_bytes())?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+
+        drop(tmp_file);
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+
+        if let Some(dir) = parent {
+            if let Ok(dir_handle) = std::fs::File::open(dir) {
+                let _ = dir_handle.sync_all();
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::ffi::OsString;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    use super::unix_common::{
+        run_command_checked, run_command_output, spawn_detached, write_text_file_atomic,
+    };
+    use super::{
+        parse_macos_plist_binary_path, render_macos_launch_agent_plist, ServiceManager,
+        ServiceMechanism, ServiceStatus, MACOS_LAUNCH_AGENT_LABEL,
+    };
+    use crate::HostIpcError;
+
+    fn home_dir() -> Result<PathBuf, HostIpcError> {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| HostIpcError::Service("HOME environment variable is not set".to_string()))
+    }
+
+    fn plist_path() -> Result<PathBuf, HostIpcError> {
+        Ok(home_dir()?
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist")))
+    }
+
+    fn log_path() -> Result<PathBuf, HostIpcError> {
+        Ok(home_dir()?
+            .join("Library")
+            .join("Logs")
+            .join("ScreenLink")
+            .join("hostd.log"))
+    }
+
+    async fn gui_domain() -> Result<String, HostIpcError> {
+        let output = run_command_output("/usr/bin/id", vec![OsString::from("-u")]).await?;
+        if !output.status.success() {
+            return Err(HostIpcError::Service(format!(
+                "`/usr/bin/id -u` failed with status {}",
+                output.status
+            )));
+        }
+        let uid_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let uid: u32 = uid_str.parse().map_err(|err| {
+            HostIpcError::Service(format!("unexpected uid output `{uid_str}`: {err}"))
+        })?;
+        Ok(format!("gui/{uid}"))
+    }
+
+    pub async fn inspect_autostart() -> (ServiceMechanism, bool, Option<PathBuf>) {
+        let Ok(path) = plist_path() else {
+            return (ServiceMechanism::MacOsLaunchAgent, false, None);
+        };
+        if !path.is_file() {
+            return (ServiceMechanism::MacOsLaunchAgent, false, None);
+        }
+        let registered = std::fs::read_to_string(&path)
+            .ok()
+            .as_deref()
+            .and_then(parse_macos_plist_binary_path);
+        (ServiceMechanism::MacOsLaunchAgent, true, registered)
+    }
+
+    pub async fn install(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let bin = mgr.require_expected_binary()?;
+        let plist = plist_path()?;
+        let log = log_path()?;
+        if let Some(log_parent) = log.parent() {
+            std::fs::create_dir_all(log_parent)?;
+        }
+
+        let xml = render_macos_launch_agent_plist(bin, mgr.effective_custom_config_dir(), &log);
+        write_text_file_atomic(&plist, &xml)?;
+
+        let domain = gui_domain().await?;
+        let target = format!("{domain}/{MACOS_LAUNCH_AGENT_LABEL}");
+
+        let bootout_res = run_command_output(
+            "launchctl",
+            vec![OsString::from("bootout"), OsString::from(&target)],
+        )
+        .await;
+        let had_loaded_job = matches!(bootout_res, Ok(out) if out.status.success());
+        if mgr.probe_daemon().await.0 {
+            let _ = mgr.stop_daemon_via_ipc().await;
+        }
+
+        // `launchctl bootout` can finish unloading asynchronously on macOS; retry bootstrap
+        // briefly if an existing job was just booted out.
+        let max_bootstrap_attempts = if had_loaded_job { 4 } else { 1 };
+        let mut last_bootstrap_err = None;
+        for attempt in 0..max_bootstrap_attempts {
+            match run_command_checked(
+                "launchctl",
+                vec![
+                    OsString::from("bootstrap"),
+                    OsString::from(&domain),
+                    plist.clone().into_os_string(),
+                ],
+            )
+            .await
+            {
+                Ok(()) => {
+                    last_bootstrap_err = None;
+                    break;
+                }
+                Err(err) => {
+                    last_bootstrap_err = Some(err);
+                    if attempt + 1 < max_bootstrap_attempts {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_bootstrap_err {
+            return Err(err);
+        }
+
+        run_command_checked(
+            "launchctl",
+            vec![
+                OsString::from("kickstart"),
+                OsString::from("-k"),
+                OsString::from(&target),
+            ],
+        )
+        .await?;
+
+        mgr.wait_for_daemon_ready().await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn uninstall(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        if let Ok(domain) = gui_domain().await {
+            let target = format!("{domain}/{MACOS_LAUNCH_AGENT_LABEL}");
+            let _ = run_command_output(
+                "launchctl",
+                vec![OsString::from("bootout"), OsString::from(&target)],
+            )
+            .await;
+        }
+
+        let plist = plist_path()?;
+        match std::fs::remove_file(&plist) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        mgr.stop_daemon_via_ipc().await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        if mgr.probe_daemon().await.0 {
+            return Ok(mgr.status().await);
+        }
+
+        let plist = plist_path()?;
+        if plist.is_file() {
+            let domain = gui_domain().await?;
+            let target = format!("{domain}/{MACOS_LAUNCH_AGENT_LABEL}");
+            let _ = run_command_output(
+                "launchctl",
+                vec![
+                    OsString::from("bootstrap"),
+                    OsString::from(&domain),
+                    plist.into_os_string(),
+                ],
+            )
+            .await;
+            run_command_checked(
+                "launchctl",
+                vec![OsString::from("kickstart"), OsString::from(&target)],
+            )
+            .await?;
+        } else {
+            let bin = mgr.require_expected_binary()?;
+            spawn_detached(bin, mgr.effective_custom_config_dir())?;
+        }
+
+        mgr.wait_for_daemon_ready().await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn stop(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        mgr.stop_daemon_via_ipc().await?;
+        Ok(mgr.status().await)
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::ptr::{null, null_mut};
+
+    use tracing::warn;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    use super::{
+        format_windows_run_command, parse_windows_run_binary_path, ServiceManager,
+        ServiceMechanism, ServiceStatus, WINDOWS_RUN_SUBKEY, WINDOWS_RUN_VALUE_NAME,
+    };
+    use crate::HostIpcError;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const MAX_REG_QUERY_RETRIES: usize = 4;
+
+    struct RegKeyGuard(HKEY);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened by RegOpenKeyExW/RegCreateKeyExW and is closed once.
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn encode_wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn decode_wide_reg_sz(units: &[u16]) -> String {
+        let len = units
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(units.len());
+        String::from_utf16_lossy(&units[..len])
+    }
+
+    fn win32_reg_err(op: &str, code: u32) -> HostIpcError {
+        let io_err = std::io::Error::from_raw_os_error(code as i32);
+        HostIpcError::Service(format!("Windows Registry {op} failed (code {code}): {io_err}"))
+    }
+
+    fn read_windows_run_value() -> Result<Option<String>, HostIpcError> {
+        let subkey_w = encode_wide_nul(WINDOWS_RUN_SUBKEY);
+        let value_name_w = encode_wide_nul(WINDOWS_RUN_VALUE_NAME);
+        let mut hkey: HKEY = null_mut();
+
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16 alive across the call; `hkey` receives handle.
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(win32_reg_err("RegOpenKeyExW", open_status));
+        }
+        let key = RegKeyGuard(hkey);
+
+        let mut value_type: REG_VALUE_TYPE = 0;
+        let mut byte_len: u32 = 0;
+
+        // SAFETY: `key.0` is a valid open HKEY and `value_name_w` is NUL-terminated UTF-16.
+        let size_status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                value_name_w.as_ptr(),
+                null(),
+                &mut value_type,
+                null_mut(),
+                &mut byte_len,
+            )
+        };
+        if size_status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if size_status != ERROR_SUCCESS && size_status != ERROR_MORE_DATA {
+            return Err(win32_reg_err("RegQueryValueExW(size)", size_status));
+        }
+        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+            return Err(HostIpcError::Service(format!(
+                "unexpected Registry value type {value_type} for {WINDOWS_RUN_VALUE_NAME}"
+            )));
+        }
+        if byte_len == 0 {
+            return Ok(Some(String::new()));
+        }
+
+        for _ in 0..MAX_REG_QUERY_RETRIES {
+            let u16_cap = (byte_len as usize).div_ceil(2);
+            let mut buf = vec![0u16; u16_cap];
+            let mut buf_bytes = u32::try_from(buf.len() * std::mem::size_of::<u16>())
+                .map_err(|_| HostIpcError::Service("Registry value size overflow".to_string()))?;
+
+            // SAFETY: `buf` has capacity `buf_bytes` bytes and remains alive across the call.
+            let read_status = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    value_name_w.as_ptr(),
+                    null(),
+                    &mut value_type,
+                    buf.as_mut_ptr().cast::<u8>(),
+                    &mut buf_bytes,
+                )
+            };
+            if read_status == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if read_status == ERROR_MORE_DATA {
+                byte_len = buf_bytes;
+                continue;
+            }
+            if read_status != ERROR_SUCCESS {
+                return Err(win32_reg_err("RegQueryValueExW(read)", read_status));
+            }
+            if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+                return Err(HostIpcError::Service(format!(
+                    "unexpected Registry value type {value_type} for {WINDOWS_RUN_VALUE_NAME}"
+                )));
+            }
+            let valid_units = ((buf_bytes as usize) / 2).min(buf.len());
+            return Ok(Some(decode_wide_reg_sz(&buf[..valid_units])));
+        }
+
+        Err(HostIpcError::Service(
+            "Windows Registry value changed concurrently while reading".to_string(),
+        ))
+    }
+
+    fn write_windows_run_value(command: &str) -> Result<(), HostIpcError> {
+        let subkey_w = encode_wide_nul(WINDOWS_RUN_SUBKEY);
+        let value_name_w = encode_wide_nul(WINDOWS_RUN_VALUE_NAME);
+        let value_w = encode_wide_nul(command);
+        let cb_data = u32::try_from(value_w.len() * std::mem::size_of::<u16>()).map_err(|_| {
+            HostIpcError::Service("Windows Run command exceeds Registry size limit".to_string())
+        })?;
+
+        let mut hkey: HKEY = null_mut();
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16; optional pointer args are null.
+        let create_status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null(),
+                &mut hkey,
+                null_mut(),
+            )
+        };
+        if create_status != ERROR_SUCCESS {
+            return Err(win32_reg_err("RegCreateKeyExW", create_status));
+        }
+        let key = RegKeyGuard(hkey);
+
+        // SAFETY: `key.0` is open for KEY_SET_VALUE; `value_name_w` and `value_w` are NUL-terminated
+        // UTF-16 buffers with `cb_data` matching `value_w`'s exact byte length.
+        let set_status = unsafe {
+            RegSetValueExW(
+                key.0,
+                value_name_w.as_ptr(),
+                0,
+                REG_SZ,
+                value_w.as_ptr().cast::<u8>(),
+                cb_data,
+            )
+        };
+        if set_status != ERROR_SUCCESS {
+            return Err(win32_reg_err("RegSetValueExW", set_status));
+        }
+        Ok(())
+    }
+
+    fn delete_windows_run_value() -> Result<(), HostIpcError> {
+        let subkey_w = encode_wide_nul(WINDOWS_RUN_SUBKEY);
+        let value_name_w = encode_wide_nul(WINDOWS_RUN_VALUE_NAME);
+        let mut hkey: HKEY = null_mut();
+
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16 alive across the call.
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(win32_reg_err("RegOpenKeyExW(delete)", open_status));
+        }
+        let key = RegKeyGuard(hkey);
+
+        // SAFETY: `key.0` is open for KEY_SET_VALUE and `value_name_w` is NUL-terminated UTF-16.
+        let del_status = unsafe { RegDeleteValueW(key.0, value_name_w.as_ptr()) };
+        if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(win32_reg_err("RegDeleteValueW", del_status))
+        }
+    }
+
+    pub async fn inspect_autostart() -> (ServiceMechanism, bool, Option<PathBuf>) {
+        match read_windows_run_value() {
+            Ok(Some(cmd)) => {
+                let registered = parse_windows_run_binary_path(&cmd);
+                (ServiceMechanism::WindowsRegistryRun, true, registered)
+            }
+            Ok(None) => (ServiceMechanism::WindowsRegistryRun, false, None),
+            Err(err) => {
+                warn!(%err, "failed to read HKCU Run registry entry");
+                (ServiceMechanism::WindowsRegistryRun, false, None)
+            }
+        }
+    }
+
+    pub async fn install(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let bin = mgr.require_expected_binary()?;
+        let command = format_windows_run_command(bin, mgr.effective_custom_config_dir());
+        write_windows_run_value(&command)?;
+        start(mgr).await
+    }
+
+    pub async fn uninstall(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        delete_windows_run_value()?;
+        mgr.stop_daemon_via_ipc().await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        if mgr.probe_daemon().await.0 {
+            return Ok(mgr.status().await);
+        }
+
+        let bin = mgr.require_expected_binary()?;
+        let mut cmd = Command::new(bin);
+        cmd.arg("run");
+        if let Some(dir) = mgr.effective_custom_config_dir() {
+            cmd.arg("--config-dir").arg(dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+
+        cmd.spawn().map_err(|err| {
+            HostIpcError::Service(format!(
+                "failed to spawn host daemon {}: {err}",
+                bin.display()
+            ))
+        })?;
+
+        mgr.wait_for_daemon_ready().await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn stop(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        mgr.stop_daemon_via_ipc().await?;
+        Ok(mgr.status().await)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::ffi::OsString;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    use super::unix_common::{
+        run_command_checked, run_command_output, spawn_detached, write_text_file_atomic,
+    };
+    use super::{
+        parse_linux_systemd_exec_start, parse_linux_xdg_exec_binary_path,
+        render_linux_systemd_unit, render_linux_xdg_autostart_desktop, ServiceManager,
+        ServiceMechanism, ServiceStatus, LINUX_SYSTEMD_UNIT_NAME, LINUX_XDG_DESKTOP_NAME,
+    };
+    use crate::HostIpcError;
+
+    fn xdg_config_home() -> Result<PathBuf, HostIpcError> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            let path = PathBuf::from(xdg);
+            if !path.as_os_str().is_empty() && path.is_absolute() {
+                return Ok(path);
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                HostIpcError::Service(
+                    "neither XDG_CONFIG_HOME nor HOME environment variable is set".to_string(),
+                )
+            })?;
+        Ok(home.join(".config"))
+    }
+
+    fn systemd_unit_path() -> Result<PathBuf, HostIpcError> {
+        Ok(xdg_config_home()?
+            .join("systemd")
+            .join("user")
+            .join(LINUX_SYSTEMD_UNIT_NAME))
+    }
+
+    fn xdg_desktop_path() -> Result<PathBuf, HostIpcError> {
+        Ok(xdg_config_home()?
+            .join("autostart")
+            .join(LINUX_XDG_DESKTOP_NAME))
+    }
+
+    async fn is_systemd_user_available() -> bool {
+        matches!(
+            run_command_output(
+                "systemctl",
+                vec![OsString::from("--user"), OsString::from("show-environment")],
+            )
+            .await,
+            Ok(out) if out.status.success()
+        )
+    }
+
+    async fn is_systemd_unit_enabled() -> bool {
+        matches!(
+            run_command_output(
+                "systemctl",
+                vec![
+                    OsString::from("--user"),
+                    OsString::from("is-enabled"),
+                    OsString::from(LINUX_SYSTEMD_UNIT_NAME),
+                ],
+            )
+            .await,
+            Ok(out) if out.status.success()
+        )
+    }
+
+    pub async fn inspect_autostart() -> (ServiceMechanism, bool, Option<PathBuf>) {
+        if is_systemd_user_available().await {
+            let Ok(unit_path) = systemd_unit_path() else {
+                return (ServiceMechanism::LinuxSystemdUser, false, None);
+            };
+            if !unit_path.is_file() || !is_systemd_unit_enabled().await {
+                return (ServiceMechanism::LinuxSystemdUser, false, None);
+            }
+            let registered = std::fs::read_to_string(&unit_path)
+                .ok()
+                .as_deref()
+                .and_then(parse_linux_systemd_exec_start);
+            (ServiceMechanism::LinuxSystemdUser, true, registered)
+        } else {
+            let Ok(desktop_path) = xdg_desktop_path() else {
+                return (ServiceMechanism::LinuxXdgAutostart, false, None);
+            };
+            if !desktop_path.is_file() {
+                return (ServiceMechanism::LinuxXdgAutostart, false, None);
+            }
+            let registered = std::fs::read_to_string(&desktop_path)
+                .ok()
+                .as_deref()
+                .and_then(parse_linux_xdg_exec_binary_path);
+            (ServiceMechanism::LinuxXdgAutostart, true, registered)
+        }
+    }
+
+    pub async fn install(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let bin = mgr.require_expected_binary()?;
+
+        if is_systemd_user_available().await {
+            let unit_path = systemd_unit_path()?;
+            let unit_text = render_linux_systemd_unit(bin, mgr.effective_custom_config_dir());
+            write_text_file_atomic(&unit_path, &unit_text)?;
+
+            run_command_checked(
+                "systemctl",
+                vec![OsString::from("--user"), OsString::from("daemon-reload")],
+            )
+            .await?;
+
+            if mgr.probe_daemon().await.0 {
+                let _ = run_command_output(
+                    "systemctl",
+                    vec![
+                        OsString::from("--user"),
+                        OsString::from("stop"),
+                        OsString::from(LINUX_SYSTEMD_UNIT_NAME),
+                    ],
+                )
+                .await;
+                if mgr.probe_daemon().await.0 {
+                    mgr.stop_daemon_via_ipc().await?;
+                }
+            }
+
+            run_command_checked(
+                "systemctl",
+                vec![
+                    OsString::from("--user"),
+                    OsString::from("enable"),
+                    OsString::from("--now"),
+                    OsString::from(LINUX_SYSTEMD_UNIT_NAME),
+                ],
+            )
+            .await?;
+
+            mgr.wait_for_daemon_ready().await?;
+            Ok(mgr.status().await)
+        } else {
+            let desktop_path = xdg_desktop_path()?;
+            let desktop_text =
+                render_linux_xdg_autostart_desktop(bin, mgr.effective_custom_config_dir());
+            write_text_file_atomic(&desktop_path, &desktop_text)?;
+            start(mgr).await
+        }
+    }
+
+    pub async fn uninstall(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        if is_systemd_user_available().await {
+            let _ = run_command_output(
+                "systemctl",
+                vec![
+                    OsString::from("--user"),
+                    OsString::from("disable"),
+                    OsString::from("--now"),
+                    OsString::from(LINUX_SYSTEMD_UNIT_NAME),
+                ],
+            )
+            .await;
+
+            if let Ok(unit_path) = systemd_unit_path() {
+                match std::fs::remove_file(&unit_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            let _ = run_command_output(
+                "systemctl",
+                vec![OsString::from("--user"), OsString::from("daemon-reload")],
+            )
+            .await;
+        }
+
+        if let Ok(desktop_path) = xdg_desktop_path() {
+            match std::fs::remove_file(&desktop_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        mgr.stop_daemon_via_ipc().await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn start(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        if mgr.probe_daemon().await.0 {
+            return Ok(mgr.status().await);
+        }
+
+        let use_systemd = is_systemd_user_available().await
+            && systemd_unit_path().is_ok_and(|p| p.is_file());
+
+        if use_systemd {
+            run_command_checked(
+                "systemctl",
+                vec![
+                    OsString::from("--user"),
+                    OsString::from("start"),
+                    OsString::from(LINUX_SYSTEMD_UNIT_NAME),
+                ],
+            )
+            .await?;
+        } else {
+            let bin = mgr.require_expected_binary()?;
+            spawn_detached(bin, mgr.effective_custom_config_dir())?;
+        }
+
+        mgr.wait_for_daemon_ready().await?;
+        Ok(mgr.status().await)
+    }
+
+    pub async fn stop(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        let use_systemd = is_systemd_user_available().await
+            && systemd_unit_path().is_ok_and(|p| p.is_file());
+
+        if use_systemd {
+            let _ = run_command_output(
+                "systemctl",
+                vec![
+                    OsString::from("--user"),
+                    OsString::from("stop"),
+                    OsString::from(LINUX_SYSTEMD_UNIT_NAME),
+                ],
+            )
+            .await;
+            if mgr.probe_daemon().await.0 {
+                mgr.stop_daemon_via_ipc().await?;
+            } else {
+                mgr.wait_for_daemon_stopped().await?;
+            }
+        } else {
+            mgr.stop_daemon_via_ipc().await?;
+        }
+
+        Ok(mgr.status().await)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+mod platform {
+    use std::path::PathBuf;
+
+    use super::{ServiceManager, ServiceMechanism, ServiceStatus};
+    use crate::HostIpcError;
+
+    pub async fn inspect_autostart() -> (ServiceMechanism, bool, Option<PathBuf>) {
+        (ServiceMechanism::LinuxXdgAutostart, false, None)
+    }
+
+    pub async fn install(_mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        Err(HostIpcError::Service(
+            "service management is not supported on this platform".to_string(),
+        ))
+    }
+
+    pub async fn uninstall(_mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        Err(HostIpcError::Service(
+            "service management is not supported on this platform".to_string(),
+        ))
+    }
+
+    pub async fn start(_mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        Err(HostIpcError::Service(
+            "service management is not supported on this platform".to_string(),
+        ))
+    }
+
+    pub async fn stop(mgr: &ServiceManager) -> Result<ServiceStatus, HostIpcError> {
+        mgr.stop_daemon_via_ipc().await?;
+        Ok(mgr.status().await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_plist_includes_aqua_interactive_keepalive_and_escapes_xml() {
+        let bin = Path::new("/Applications/ScreenLink & Co/Contents/MacOS/screenlink-hostd");
+        let log = Path::new("/Users/tester/Library/Logs/ScreenLink & Co/hostd.log");
+
+        let plist = render_macos_launch_agent_plist(bin, None, log);
+        assert!(plist.contains("<string>com.screenlink.hostd</string>"));
+        assert!(plist.contains("<string>Aqua</string>"));
+        assert!(plist.contains("<string>Interactive</string>"));
+        assert!(plist.contains("<key>SuccessfulExit</key>"));
+        let exit_idx = plist.find("<key>SuccessfulExit</key>").unwrap();
+        let after_exit = &plist[exit_idx + "<key>SuccessfulExit</key>".len()..];
+        assert!(after_exit.trim_start().starts_with("<false/>"));
+        assert!(plist.contains("ScreenLink &amp; Co"));
+        assert!(!plist.contains("--config-dir"));
+        assert_eq!(
+            parse_macos_plist_binary_path(&plist),
+            Some(bin.to_path_buf())
+        );
+
+        let custom_dir = Path::new("/Users/tester/Custom <Config> & Dir");
+        let plist_custom = render_macos_launch_agent_plist(bin, Some(custom_dir), log);
+        let run_idx = plist_custom.find("<string>run</string>").unwrap();
+        let flag_idx = plist_custom.find("<string>--config-dir</string>").unwrap();
+        let val_idx = plist_custom
+            .find("<string>/Users/tester/Custom &lt;Config&gt; &amp; Dir</string>")
+            .unwrap();
+        assert!(run_idx < flag_idx);
+        assert!(flag_idx < val_idx);
+        assert_eq!(
+            parse_macos_plist_binary_path(&plist_custom),
+            Some(bin.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn macos_plist_parser_handles_empty_array_and_double_escaped_entities() {
+        let empty_array = r#"<dict>
+            <key>ProgramArguments</key>
+            <array/>
+            <key>LimitLoadToSessionType</key>
+            <string>Aqua</string>
+        </dict>"#;
+        assert_eq!(parse_macos_plist_binary_path(empty_array), None);
+
+        let tricky_bin = Path::new("/Applications/A&lt;B 'C' \"D\"/screenlink-hostd");
+        let plist = render_macos_launch_agent_plist(tricky_bin, None, Path::new("/tmp/hostd.log"));
+        assert!(plist.contains("A&amp;lt;B &apos;C&apos; &quot;D&quot;"));
+        assert_eq!(
+            parse_macos_plist_binary_path(&plist),
+            Some(tricky_bin.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn windows_run_command_quotes_spaces_and_unicode_and_roundtrips() {
+        let bin = Path::new(r"D:\Project\屏幕互联\target\release\screenlink-hostd.exe");
+
+        let cmd_default = format_windows_run_command(bin, None);
+        assert_eq!(
+            cmd_default,
+            r#""D:\Project\屏幕互联\target\release\screenlink-hostd.exe" run"#
+        );
+        assert_eq!(
+            parse_windows_run_binary_path(&cmd_default),
+            Some(bin.to_path_buf())
+        );
+
+        let custom_dir = Path::new(r"D:\Project\屏幕互联\My Config Dir\");
+        let cmd_custom = format_windows_run_command(bin, Some(custom_dir));
+        assert!(cmd_custom.contains("--config-dir"));
+        assert!(cmd_custom.contains(r#""D:\Project\屏幕互联\My Config Dir\\""#));
+        assert_eq!(
+            parse_windows_run_binary_path(&cmd_custom),
+            Some(bin.to_path_buf())
+        );
+
+        let spaced_bin = Path::new(r"C:\Program Files\ScreenLink\screenlink-hostd.exe");
+        let cmd_spaced = format_windows_run_command(spaced_bin, None);
+        assert_eq!(
+            parse_windows_run_binary_path(&cmd_spaced),
+            Some(spaced_bin.to_path_buf())
+        );
+
+        // Also supports unquoted paths and rejects empty/malformed commands.
+        assert_eq!(
+            parse_windows_run_binary_path(r"C:\ScreenLink\screenlink-hostd.exe run"),
+            Some(PathBuf::from(r"C:\ScreenLink\screenlink-hostd.exe"))
+        );
+        assert_eq!(parse_windows_run_binary_path("   "), None);
+        assert_eq!(parse_windows_run_binary_path(r#""C:\unclosed.exe"#), None);
+    }
+
+    #[test]
+    fn linux_systemd_unit_passes_graphical_env_and_roundtrips() {
+        let bin = Path::new("/opt/ScreenLink Host/100% Real/screenlink-hostd");
+        let unit = render_linux_systemd_unit(bin, None);
+
+        assert!(unit.contains("After=graphical-session.target"));
+        assert!(unit.contains(
+            "PassEnvironment=DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR"
+        ));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains("RestartSec=2"));
+        assert!(unit.contains("WantedBy=graphical-session.target default.target"));
+        assert!(!unit.contains("--config-dir"));
+        assert_eq!(
+            parse_linux_systemd_exec_start(&unit),
+            Some(bin.to_path_buf())
+        );
+
+        let custom_dir = Path::new("/home/tester/my config/100%");
+        let unit_custom = render_linux_systemd_unit(bin, Some(custom_dir));
+        assert!(unit_custom.contains("--config-dir"));
+        assert!(unit_custom.contains("100%%"));
+        assert_eq!(
+            parse_linux_systemd_exec_start(&unit_custom),
+            Some(bin.to_path_buf())
+        );
+
+        // Simple path without spaces stays clean and unquoted while still round-tripping.
+        let simple_bin = Path::new("/usr/local/bin/screenlink-hostd");
+        let simple_unit = render_linux_systemd_unit(simple_bin, None);
+        assert!(simple_unit.contains("ExecStart=/usr/local/bin/screenlink-hostd run\n"));
+        assert_eq!(
+            parse_linux_systemd_exec_start(&simple_unit),
+            Some(simple_bin.to_path_buf())
+        );
+
+        // Handles systemd reset + prefix markers.
+        let prefixed = "[Service]\nExecStart=/old/bin\nExecStart=\nExecStart=-/new/bin run\n";
+        assert_eq!(
+            parse_linux_systemd_exec_start(prefixed),
+            Some(PathBuf::from("/new/bin"))
+        );
+    }
+
+    #[test]
+    fn linux_xdg_autostart_desktop_roundtrips() {
+        let bin = Path::new("/opt/ScreenLink & Co/100% Host/screenlink-hostd");
+        let desktop = render_linux_xdg_autostart_desktop(bin, None);
+
+        assert!(desktop.contains("Type=Application"));
+        assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+        assert!(desktop.contains("Terminal=false"));
+        assert!(!desktop.contains("--config-dir"));
+        assert_eq!(
+            parse_linux_xdg_exec_binary_path(&desktop),
+            Some(bin.to_path_buf())
+        );
+
+        let custom_dir = Path::new("/home/tester/My Config/ScreenLink");
+        let desktop_custom = render_linux_xdg_autostart_desktop(bin, Some(custom_dir));
+        assert!(desktop_custom.contains("--config-dir"));
+        assert_eq!(
+            parse_linux_xdg_exec_binary_path(&desktop_custom),
+            Some(bin.to_path_buf())
+        );
+
+        // Special characters requiring both Exec-level and Desktop-string escaping.
+        let tricky = Path::new(r#"/opt/A "B" $C `D` \E 100%/screenlink-hostd"#);
+        let desktop_tricky = render_linux_xdg_autostart_desktop(tricky, None);
+        assert_eq!(
+            parse_linux_xdg_exec_binary_path(&desktop_tricky),
+            Some(tricky.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn path_mismatch_detected_when_registered_binary_differs() {
+        let path_a = Path::new("/Applications/ScreenLink.app/Contents/MacOS/screenlink-hostd");
+        let path_b =
+            Path::new("/Users/tester/Downloads/ScreenLink.app/Contents/MacOS/screenlink-hostd");
+
+        assert!(!detect_path_mismatch(Some(path_a), Some(path_a)));
+        assert!(detect_path_mismatch(Some(path_a), Some(path_b)));
+        assert!(!detect_path_mismatch(None, Some(path_a)));
+        assert!(!detect_path_mismatch(Some(path_a), None));
+        assert!(!detect_path_mismatch(None, None));
+
+        #[cfg(windows)]
+        {
+            let win_upper = Path::new(r"D:\Project\屏幕互联\Target\Release\ScreenLink-Hostd.exe");
+            let win_lower = Path::new(r"d:\project\屏幕互联\target\release\screenlink-hostd.exe");
+            let win_slash = Path::new("d:/project/屏幕互联/target/release/screenlink-hostd.exe");
+            let win_verbatim =
+                Path::new(r"\\?\D:\Project\屏幕互联\target\release\screenlink-hostd.exe");
+            let win_other = Path::new(r"C:\Other\screenlink-hostd.exe");
+            assert!(!detect_path_mismatch(Some(win_upper), Some(win_lower)));
+            assert!(!detect_path_mismatch(Some(win_upper), Some(win_slash)));
+            assert!(!detect_path_mismatch(Some(win_upper), Some(win_verbatim)));
+            assert!(detect_path_mismatch(Some(win_upper), Some(win_other)));
+        }
+
+        let default_mgr = ServiceManager::new(default_config_dir(), None);
+        assert_eq!(default_mgr.effective_custom_config_dir(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_utf16_registry_codec_roundtrips_unicode_and_strips_nul() {
+        let sample = r#""D:\Project\屏幕互联\target\release\screenlink-hostd.exe" run"#;
+        let encoded = platform::encode_wide_nul(sample);
+        assert_eq!(encoded.last(), Some(&0u16));
+        assert_eq!(platform::decode_wide_reg_sz(&encoded), sample);
+
+        // Handles missing trailing NUL and extra padding after the first NUL.
+        let without_nul = &encoded[..encoded.len() - 1];
+        assert_eq!(platform::decode_wide_reg_sz(without_nul), sample);
+        let mut with_extra = encoded.clone();
+        with_extra.extend_from_slice(&[b'X' as u16, 0]);
+        assert_eq!(platform::decode_wide_reg_sz(&with_extra), sample);
+    }
+
+    #[tokio::test]
+    async fn service_manager_probes_and_gracefully_stops_live_ipc_server() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+
+        use sl_capture::{MockCapturer, MockCursorCapturer};
+        use sl_clipboard::MockClipboard;
+        use sl_core::{AppPreferences, HostDaemonRuntime, HostRuntimeHooks, SystemClock};
+        use sl_input::MockInjector;
+        use sl_protocol::{DisplayInfo, OsKind, PermissionReport};
+
+        use crate::HostIpcServer;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expected_bin = dir.path().join("screenlink-hostd");
+        let mgr = ServiceManager::new(dir.path().to_path_buf(), Some(expected_bin.clone()));
+        assert_eq!(mgr.config_dir(), dir.path());
+        assert_eq!(mgr.expected_binary_path(), Some(expected_bin.as_path()));
+        assert_eq!(mgr.effective_custom_config_dir(), Some(dir.path()));
+
+        // Initially no daemon is running for this isolated config dir.
+        let before = mgr.status().await;
+        assert!(!before.daemon_running);
+        assert_eq!(before.daemon_pid, None);
+
+        // Start a real in-process HostIpcServer in the isolated tempdir.
+        let prefs = AppPreferences::for_test(dir.path());
+        let (runtime, ev_rx) = HostDaemonRuntime::start_with_hooks(
+            dir.path().to_path_buf(),
+            prefs,
+            HostRuntimeHooks {
+                os_kind: OsKind::current(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                enable_discovery: false,
+                shared_link_rate_limit_bps: None,
+                clock: Arc::new(SystemClock::new()),
+                permission_checker: Arc::new(|| PermissionReport {
+                    screen_recording_granted: true,
+                    accessibility_granted: true,
+                    wayland_host_blocked: false,
+                    guidance: None,
+                }),
+                host_backend_factory: Arc::new(|| {
+                    Ok((
+                        Box::new(MockCapturer::new(vec![DisplayInfo {
+                            id: 0,
+                            name: "Primary".to_string(),
+                            width_px: 256,
+                            height_px: 192,
+                            logical_width: 256,
+                            logical_height: 192,
+                            scale_factor: 1.0,
+                            x: 0,
+                            y: 0,
+                            is_primary: true,
+                            refresh_hz: Some(60),
+                        }])),
+                        Box::new(MockCursorCapturer::new()),
+                        Box::new(MockInjector::new()),
+                        Box::new(MockClipboard::new()),
+                    ))
+                }),
+            },
+        )
+        .await
+        .expect("start HostDaemonRuntime");
+        let runtime = Arc::new(runtime);
+
+        let (server, mut shutdown_rx) =
+            HostIpcServer::start(dir.path().to_path_buf(), Arc::clone(&runtime), ev_rx, None)
+                .await
+                .expect("start HostIpcServer");
+
+        let server_task = tokio::spawn(async move {
+            let _ = shutdown_rx.changed().await;
+            server.shutdown().await;
+            runtime.shutdown().await;
+        });
+
+        let running = mgr.status().await;
+        assert!(running.daemon_running);
+        assert_eq!(running.daemon_pid, Some(std::process::id()));
+
+        // Stop via ServiceManager -> sends IpcRequest::ShutdownDaemon and waits for shutdown.
+        let after_stop = mgr.stop().await.expect("graceful stop should succeed");
+        assert!(!after_stop.daemon_running);
+        assert_eq!(after_stop.daemon_pid, None);
+
+        server_task.await.expect("server shutdown task");
+    }
+
+    #[tokio::test]
+    async fn service_manager_start_errors_clearly_when_binary_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let mgr_none = ServiceManager::new(dir.path().to_path_buf(), None);
+        let err = mgr_none
+            .start()
+            .await
+            .expect_err("start without binary must error");
+        assert!(matches!(err, HostIpcError::Service(_)));
+
+        let missing = dir.path().join("does-not-exist-hostd");
+        let mgr_missing = ServiceManager::new(dir.path().to_path_buf(), Some(missing));
+        let err = mgr_missing
+            .start()
+            .await
+            .expect_err("start with missing binary must error");
+        assert!(matches!(err, HostIpcError::Service(_)));
+    }
+}
