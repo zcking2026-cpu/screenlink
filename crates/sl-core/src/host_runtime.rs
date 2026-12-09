@@ -377,7 +377,6 @@ impl HostDaemonRuntime {
             ));
         };
         host.set_accepting_connections(accepting).await?;
-        drop(host_guard);
 
         let beacon = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,6 +385,7 @@ impl HostDaemonRuntime {
             st.beacon.clone()
         };
         self.push_beacon_update(beacon);
+        drop(host_guard);
         Ok(())
     }
 
@@ -399,6 +399,7 @@ impl HostDaemonRuntime {
 
     pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), CoreError> {
         let allowed_roots = build_allowed_roots(&prefs)?;
+        let host_guard = self.host.lock().await;
         prefs.save(&self.config_dir.join("preferences.json"))?;
 
         let beacon = {
@@ -409,7 +410,6 @@ impl HostDaemonRuntime {
         };
         self.push_beacon_update(beacon);
 
-        let host_guard = self.host.lock().await;
         if let Some(host) = host_guard.as_ref() {
             host.update_live_settings(
                 prefs.display_name,
@@ -421,6 +421,7 @@ impl HostDaemonRuntime {
             )
             .await?;
         }
+        drop(host_guard);
         Ok(())
     }
 

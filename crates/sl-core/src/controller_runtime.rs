@@ -53,6 +53,7 @@ pub struct ControllerRuntime {
     prefs: Mutex<AppPreferences>,
     hooks: ControllerRuntimeHooks,
     event_tx: mpsc::Sender<CoreEvent>,
+    runtime_handle: tokio::runtime::Handle,
 }
 
 impl ControllerRuntime {
@@ -85,6 +86,7 @@ impl ControllerRuntime {
         )?;
 
         let (event_tx, event_rx) = mpsc::channel(CORE_EVENT_CHANNEL_CAPACITY);
+        let runtime_handle = tokio::runtime::Handle::current();
 
         let runtime = Self {
             config_dir,
@@ -96,6 +98,7 @@ impl ControllerRuntime {
             prefs: Mutex::new(prefs),
             hooks,
             event_tx,
+            runtime_handle,
         };
 
         Ok((runtime, event_rx))
@@ -138,6 +141,7 @@ impl ControllerRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
+                let _enter = self.runtime_handle.enter();
                 *guard = start_passive_with_fallback(
                     self.identity.device_id.prefix8(),
                     requested_port,
@@ -258,6 +262,7 @@ impl ControllerRuntime {
             if let Some(old) = disc_guard.take() {
                 old.shutdown();
                 drop(old);
+                let _enter = self.runtime_handle.enter();
                 *disc_guard = start_passive_with_fallback(
                     self.identity.device_id.prefix8(),
                     prefs.discovery_port,

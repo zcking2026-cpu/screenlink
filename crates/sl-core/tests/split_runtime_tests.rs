@@ -653,3 +653,68 @@ async fn host_daemon_snapshot_captures_notices_reject_resolved_hotstart_and_revo
     host_daemon.shutdown().await;
     drop(occupied_udp);
 }
+
+#[tokio::test]
+async fn passive_discovery_enable_and_port_change_work_outside_tokio_context() {
+    let ctrl_dir = tempdir().unwrap();
+    let (controller, _ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.path().to_path_buf(),
+        AppPreferences::for_test(ctrl_dir.path()),
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ControllerRuntime");
+
+    let controller = Arc::new(controller);
+    assert!(!controller.is_passive_discovery_enabled());
+
+    // Invoke sync passive-discovery enable + discovery_port change from a plain OS thread
+    // (no active Tokio runtime context on this thread).
+    let ctrl_for_thread = Arc::clone(&controller);
+    let enabled_from_sync_thread = std::thread::spawn(move || {
+        ctrl_for_thread.set_passive_discovery_enabled(true);
+        let enabled_after_toggle = ctrl_for_thread.is_passive_discovery_enabled();
+        let port_after_toggle = ctrl_for_thread.local_device_info().discovery_port;
+
+        let probe_udp =
+            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).unwrap();
+        let next_port = probe_udp.local_addr().unwrap().port();
+        drop(probe_udp);
+
+        let mut prefs = ctrl_for_thread.get_preferences();
+        prefs.discovery_port = next_port;
+        ctrl_for_thread
+            .update_local_preferences(prefs, false)
+            .expect("update_local_preferences from non-Tokio thread");
+        let enabled_after_port_change = ctrl_for_thread.is_passive_discovery_enabled();
+        let port_after_port_change = ctrl_for_thread.local_device_info().discovery_port;
+
+        (
+            enabled_after_toggle,
+            port_after_toggle,
+            enabled_after_port_change,
+            port_after_port_change,
+        )
+    })
+    .join()
+    .expect("sync thread should not panic");
+
+    assert!(
+        enabled_from_sync_thread.0,
+        "set_passive_discovery_enabled(true) must succeed outside Tokio context"
+    );
+    assert_ne!(enabled_from_sync_thread.1, 0);
+    assert!(
+        enabled_from_sync_thread.2,
+        "update_local_preferences discovery_port restart must succeed outside Tokio context"
+    );
+    assert_ne!(enabled_from_sync_thread.3, 0);
+
+    controller.shutdown().await;
+}
