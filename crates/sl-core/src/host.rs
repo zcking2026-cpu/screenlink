@@ -37,8 +37,8 @@ use tracing::{debug, warn};
 
 use crate::clock::Clock;
 use crate::events::{
-    emit_core_event, BatchSummary, CoreEvent, HostApprovalDecision, HostApprovalRequest,
-    TransferProgressEvent, TrustedPeerInfo,
+    emit_core_event, ActiveIncomingSessionInfo, BatchSummary, CoreEvent, HostApprovalDecision,
+    HostApprovalRequest, TransferProgressEvent, TrustedPeerInfo,
 };
 use crate::CoreError;
 
@@ -267,6 +267,32 @@ impl HostService {
             return Vec::new();
         }
         reply_rx.await.unwrap_or_default()
+    }
+
+    pub async fn pending_approval_requests(&self) -> Vec<HostApprovalRequest> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .admission_tx
+            .send(AdmissionCmd::GetPendingApprovals { reply_tx })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    pub async fn active_incoming_session(&self) -> Option<ActiveIncomingSessionInfo> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .admission_tx
+            .send(AdmissionCmd::GetActiveSession { reply_tx })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.await.unwrap_or(None)
     }
 
     pub async fn revoke_trusted_peer(&self, device_id: DeviceId) -> Result<bool, CoreError> {
@@ -788,6 +814,12 @@ enum AdmissionCmd {
     ListTrustedPeers {
         reply_tx: oneshot::Sender<Vec<TrustedPeerInfo>>,
     },
+    GetPendingApprovals {
+        reply_tx: oneshot::Sender<Vec<HostApprovalRequest>>,
+    },
+    GetActiveSession {
+        reply_tx: oneshot::Sender<Option<ActiveIncomingSessionInfo>>,
+    },
     SetAccepting {
         accepting: bool,
         reply_tx: oneshot::Sender<()>,
@@ -968,6 +1000,40 @@ impl AdmissionActor {
                     .map(TrustedPeerInfo::from)
                     .collect();
                 let _ = reply_tx.send(list);
+            }
+            AdmissionCmd::GetPendingApprovals { reply_tx } => {
+                let now_ms = self.clock.now_millis();
+                let has_active_session = self.active_session.is_some();
+                let mut list: Vec<HostApprovalRequest> = self
+                    .pending_requests
+                    .iter()
+                    .map(|(&request_id, entry)| {
+                        let expires_in_secs = entry
+                            .expires_at_ms
+                            .saturating_sub(now_ms)
+                            .div_ceil(1000);
+                        HostApprovalRequest {
+                            request_id,
+                            device_id: entry.device_id.clone(),
+                            short_code: entry.device_id.short_code(),
+                            display_name: entry.hello.display_name.clone(),
+                            os_kind: entry.hello.os_kind,
+                            remote_ip: entry.conn.remote_addr().ip().to_string(),
+                            expires_in_secs,
+                            is_trusted_peer: entry.is_trusted_peer,
+                            has_active_session,
+                        }
+                    })
+                    .collect();
+                list.sort_by_key(|req| req.request_id);
+                let _ = reply_tx.send(list);
+            }
+            AdmissionCmd::GetActiveSession { reply_tx } => {
+                let info = self
+                    .active_session
+                    .as_ref()
+                    .map(RunningHostSession::active_info);
+                let _ = reply_tx.send(info);
             }
             AdmissionCmd::SetAccepting {
                 accepting,
@@ -1175,11 +1241,25 @@ impl AdmissionActor {
                 RejectReason::Timeout,
             )
             .await;
+            emit_core_event(
+                &self.event_tx,
+                CoreEvent::HostApprovalExpired {
+                    request_id,
+                    device_id: entry.device_id,
+                },
+            );
             return Err(CoreError::RequestNotFound(request_id));
         }
 
         if !entry.conn_alive.load(Ordering::SeqCst) || entry.ctrl_sender.is_closed() {
             let _ = entry.phase_tx.send(ConnPhase::Closed);
+            emit_core_event(
+                &self.event_tx,
+                CoreEvent::HostApprovalExpired {
+                    request_id,
+                    device_id: entry.device_id,
+                },
+            );
             return Err(CoreError::InvalidState(
                 "pending peer disconnected before approval".into(),
             ));
@@ -1200,6 +1280,7 @@ impl AdmissionActor {
                 RejectReason::UserRejected,
             )
             .await;
+            emit_core_event(&self.event_tx, CoreEvent::HostApprovalResolved { request_id });
             return Ok(());
         }
 
@@ -1216,6 +1297,7 @@ impl AdmissionActor {
                 RejectReason::HostBusy,
             )
             .await;
+            emit_core_event(&self.event_tx, CoreEvent::HostApprovalResolved { request_id });
             return Err(CoreError::InvalidState(
                 "another session is already active; explicit replace approval required".into(),
             ));
@@ -1231,6 +1313,7 @@ impl AdmissionActor {
         // Re-verify replacement connection is still alive after synchronous teardown, BEFORE writing trust!
         if !entry.conn_alive.load(Ordering::SeqCst) || entry.ctrl_sender.is_closed() {
             let _ = entry.phase_tx.send(ConnPhase::Closed);
+            emit_core_event(&self.event_tx, CoreEvent::HostApprovalResolved { request_id });
             return Err(CoreError::InvalidState(
                 "replacement peer disconnected during teardown".into(),
             ));
@@ -1255,7 +1338,12 @@ impl AdmissionActor {
                 last_connected_at_unix: now_unix,
                 last_ip: remote_ip.clone(),
             };
-            self.trusted_store.trust(record)?;
+            if let Err(err) = self.trusted_store.trust(record) {
+                let _ = entry.phase_tx.send(ConnPhase::Closed);
+                entry.conn.close(CODE_NORMAL_CLOSE, b"trust persistence failed");
+                emit_core_event(&self.event_tx, CoreEvent::HostApprovalResolved { request_id });
+                return Err(err.into());
+            }
         } else if was_trusted {
             let _ = self
                 .trusted_store
@@ -1279,12 +1367,14 @@ impl AdmissionActor {
             if wants_trust && !was_trusted {
                 let _ = self.trusted_store.revoke(&entry.device_id);
             }
+            emit_core_event(&self.event_tx, CoreEvent::HostApprovalResolved { request_id });
             return Err(err);
         }
 
         if wants_trust {
             self.emit_trusted_peers_changed();
         }
+        emit_core_event(&self.event_tx, CoreEvent::HostApprovalResolved { request_id });
         Ok(())
     }
 
@@ -1425,6 +1515,8 @@ impl AdmissionActor {
         let prepared = PreparedHostSession::prepare_active(
             conn_id,
             device_id.clone(),
+            remote_ip.clone(),
+            trusted,
             conn,
             hello.clone(),
             ctrl_sender.clone(),
@@ -2421,6 +2513,10 @@ impl ActiveSessionDispatch {
 struct PreparedHostSession {
     conn_id: u64,
     device_id: DeviceId,
+    display_name: String,
+    os_kind: OsKind,
+    remote_ip: String,
+    trusted: bool,
     conn: PeerConnection,
     ctrl_sender: ControlSender,
     phase_tx: watch::Sender<ConnPhase>,
@@ -2452,6 +2548,8 @@ impl PreparedHostSession {
     fn prepare_active(
         conn_id: u64,
         device_id: DeviceId,
+        remote_ip: String,
+        trusted: bool,
         conn: PeerConnection,
         hello: AuthHello,
         ctrl_sender: ControlSender,
@@ -2673,6 +2771,10 @@ impl PreparedHostSession {
         Self {
             conn_id,
             device_id,
+            display_name: hello.display_name,
+            os_kind: hello.os_kind,
+            remote_ip,
+            trusted,
             conn,
             ctrl_sender,
             phase_tx,
@@ -2732,6 +2834,10 @@ impl PreparedHostSession {
         RunningHostSession {
             conn_id: self.conn_id,
             device_id: self.device_id,
+            display_name: self.display_name,
+            os_kind: self.os_kind,
+            remote_ip: self.remote_ip,
+            trusted: self.trusted,
             conn: self.conn,
             ctrl_sender: self.ctrl_sender,
             phase_tx: self.phase_tx,
@@ -2805,6 +2911,10 @@ impl PreparedHostSession {
 struct RunningHostSession {
     conn_id: u64,
     device_id: DeviceId,
+    display_name: String,
+    os_kind: OsKind,
+    remote_ip: String,
+    trusted: bool,
     conn: PeerConnection,
     ctrl_sender: ControlSender,
     phase_tx: watch::Sender<ConnPhase>,
@@ -2822,6 +2932,15 @@ struct RunningHostSession {
 }
 
 impl RunningHostSession {
+    fn active_info(&self) -> ActiveIncomingSessionInfo {
+        ActiveIncomingSessionInfo {
+            device_id: self.device_id.clone(),
+            display_name: self.display_name.clone(),
+            os_kind: self.os_kind,
+            remote_ip: self.remote_ip.clone(),
+            trusted: self.trusted,
+        }
+    }
     fn apply_live_settings(
         &self,
         target_fps: TargetFps,

@@ -1,7 +1,9 @@
 pub mod clock;
 pub mod controller;
+pub mod controller_runtime;
 pub mod events;
 pub mod host;
+pub mod host_runtime;
 pub mod preferences;
 pub mod runtime;
 
@@ -10,10 +12,12 @@ pub use controller::{
     ControllerConfig, ControllerSession, MAX_HW_QUEUE_AGE, MAX_HW_QUEUE_BYTES,
     MAX_HW_QUEUE_PACKETS,
 };
+pub use controller_runtime::{ControllerRuntime, ControllerRuntimeHooks};
 pub use events::{
-    BatchSummary, ControllerSessionState, CoreEvent, CursorShapeEvent, DiscoveredPeerInfo,
-    HostApprovalDecision, HostApprovalRequest, HostConfirmAction, HostIdentityPrompt,
-    HostIdentityPromptKind, KnownHostInfo, LocalDeviceInfo, TransferItemState,
+    ActiveIncomingSessionInfo, BatchSummary, ControllerSessionState, CoreEvent, CursorShapeEvent,
+    DiscoveredPeerInfo, HostApprovalDecision, HostApprovalRequest, HostConfirmAction,
+    HostDaemonSnapshot, HostIdentityPrompt, HostIdentityPromptKind, KnownHostInfo,
+    LocalDeviceInfo, PortFallbackNotice, RawDiscoveredPeer, TransferItemState,
     TransferProgressEvent, TrustedPeerInfo,
 };
 pub use host::{
@@ -22,6 +26,7 @@ pub use host::{
     MAX_QUIC_VIDEO_INFLIGHT, ORDINARY_DELTA_STALL_MS, PENDING_EXPIRY_MS,
     PENDING_REJECT_COOLDOWN_MS,
 };
+pub use host_runtime::{HostDaemonRuntime, HostRuntimeHooks};
 pub use preferences::AppPreferences;
 pub use runtime::{CoreRuntime, CoreRuntimeHooks, HostBackendFactory, HostBackendTuple};
 

@@ -1,0 +1,552 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use sl_capture::{check_platform_permissions, open_os_permission_settings};
+use sl_identity::{DeviceIdentity, TrustedPeerStore};
+use sl_protocol::{
+    DeviceId, DiscoveryBeacon, OsKind, PermissionReport, SessionCloseReason, PROTOCOL_VERSION,
+};
+use sl_transport::LanDiscoveryService;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::clock::{Clock, SystemClock};
+use crate::events::{
+    emit_core_event, CoreEvent, HostApprovalDecision, HostDaemonSnapshot, LocalDeviceInfo,
+    PortFallbackNotice, RawDiscoveredPeer, TrustedPeerInfo, CORE_EVENT_CHANNEL_CAPACITY,
+};
+use crate::host::HostService;
+use crate::preferences::AppPreferences;
+use crate::runtime::{
+    build_allowed_roots, can_run_host, default_host_backend_factory, start_active_discovery,
+    start_host_with_port_fallback, HostBackendFactory, HostStartParams,
+};
+use crate::CoreError;
+
+/// Dependency-injection hooks for [`HostDaemonRuntime::start_with_hooks`].
+pub struct HostRuntimeHooks {
+    pub os_kind: OsKind,
+    pub bind_ip: IpAddr,
+    pub enable_discovery: bool,
+    pub shared_link_rate_limit_bps: Option<u64>,
+    pub clock: Arc<dyn Clock>,
+    pub permission_checker: Arc<dyn Fn() -> PermissionReport + Send + Sync>,
+    pub host_backend_factory: HostBackendFactory,
+}
+
+impl HostRuntimeHooks {
+    pub fn production() -> Self {
+        Self {
+            os_kind: OsKind::current(),
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            enable_discovery: true,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(check_platform_permissions),
+            host_backend_factory: default_host_backend_factory(),
+        }
+    }
+
+    fn as_host_start_params(&self) -> HostStartParams<'_> {
+        HostStartParams {
+            os_kind: self.os_kind,
+            bind_ip: self.bind_ip,
+            shared_link_rate_limit_bps: self.shared_link_rate_limit_bps,
+            clock: &self.clock,
+            host_backend_factory: &self.host_backend_factory,
+        }
+    }
+}
+
+struct HostDaemonState {
+    prefs: AppPreferences,
+    permission_report: PermissionReport,
+    effective_quic_port: u16,
+    effective_discovery_port: u16,
+    accepting_connections: bool,
+    host_active: bool,
+    beacon: DiscoveryBeacon,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedHostNotices {
+    port_fallback: Option<PortFallbackNotice>,
+    last_elevation_notice: Option<String>,
+}
+
+/// Standalone persistent Host daemon runtime encapsulating [`HostService`], active LAN discovery,
+/// platform permission gating, live preferences, and cached host notices for full-state snapshots.
+pub struct HostDaemonRuntime {
+    config_dir: PathBuf,
+    identity: DeviceIdentity,
+    discovery: Mutex<Option<LanDiscoveryService>>,
+    host: tokio::sync::Mutex<Option<HostService>>,
+    state: Mutex<HostDaemonState>,
+    notices: Arc<Mutex<CachedHostNotices>>,
+    hooks: HostRuntimeHooks,
+    raw_event_tx: mpsc::Sender<CoreEvent>,
+    event_forwarder: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HostDaemonRuntime {
+    /// Start the production Host daemon runtime using native OS backends and permission checks.
+    pub async fn start(
+        config_dir: PathBuf,
+        prefs: AppPreferences,
+    ) -> Result<(Self, mpsc::Receiver<CoreEvent>), CoreError> {
+        Self::start_with_hooks(config_dir, prefs, HostRuntimeHooks::production()).await
+    }
+
+    /// Start the Host daemon runtime with injectable hooks for headless E2E testing.
+    pub async fn start_with_hooks(
+        config_dir: PathBuf,
+        prefs: AppPreferences,
+        hooks: HostRuntimeHooks,
+    ) -> Result<(Self, mpsc::Receiver<CoreEvent>), CoreError> {
+        std::fs::create_dir_all(&config_dir)?;
+        let identity = DeviceIdentity::load_or_generate(&config_dir)?;
+
+        let (raw_event_tx, mut raw_event_rx) = mpsc::channel(CORE_EVENT_CHANNEL_CAPACITY);
+        let (event_tx, event_rx) = mpsc::channel(CORE_EVENT_CHANNEL_CAPACITY);
+
+        let perm_report = (hooks.permission_checker)();
+        let can_host = can_run_host(&perm_report);
+
+        let (host_opt, effective_quic_port, port_fallback) = if can_host {
+            match start_host_with_port_fallback(
+                &config_dir,
+                &identity,
+                &prefs,
+                hooks.as_host_start_params(),
+                true,
+                &raw_event_tx,
+            )
+            .await
+            {
+                Ok((svc, actual_port, fallback)) => (Some(svc), actual_port, fallback),
+                Err(err) => {
+                    warn!(%err, "failed to start native HostService; continuing with Host inactive");
+                    (None, 0, None)
+                }
+            }
+        } else {
+            info!(
+                ?perm_report,
+                "HostService gated by platform permissions; daemon running without active HostService"
+            );
+            (None, 0, None)
+        };
+
+        let host_active = host_opt.is_some();
+        let accepting_connections = host_active;
+
+        let beacon = DiscoveryBeacon {
+            protocol_version: PROTOCOL_VERSION,
+            device_id_prefix: identity.device_id.prefix8(),
+            display_name: prefs.display_name.clone(),
+            os_kind: hooks.os_kind,
+            quic_port: effective_quic_port,
+            accepting_connections,
+        };
+
+        let (discovery_opt, effective_discovery_port) = if hooks.enable_discovery {
+            start_active_discovery(beacon.clone(), prefs.discovery_port)
+        } else {
+            (None, 0)
+        };
+
+        let notices = Arc::new(Mutex::new(CachedHostNotices {
+            port_fallback,
+            last_elevation_notice: None,
+        }));
+
+        let notices_for_task = Arc::clone(&notices);
+        let event_forwarder = tokio::spawn(async move {
+            while let Some(ev) = raw_event_rx.recv().await {
+                match &ev {
+                    CoreEvent::HostPortFallback { requested, actual } => {
+                        let mut guard = notices_for_task
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.port_fallback = Some(PortFallbackNotice {
+                            requested: *requested,
+                            actual: *actual,
+                        });
+                    }
+                    CoreEvent::InputElevationRequired { message } => {
+                        let mut guard = notices_for_task
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.last_elevation_notice = Some(message.clone());
+                    }
+                    _ => {}
+                }
+                emit_core_event(&event_tx, ev);
+            }
+        });
+
+        let runtime = Self {
+            config_dir,
+            identity,
+            discovery: Mutex::new(discovery_opt),
+            host: tokio::sync::Mutex::new(host_opt),
+            state: Mutex::new(HostDaemonState {
+                prefs,
+                permission_report: perm_report,
+                effective_quic_port,
+                effective_discovery_port,
+                accepting_connections,
+                host_active,
+                beacon,
+            }),
+            notices,
+            hooks,
+            raw_event_tx,
+            event_forwarder: Mutex::new(Some(event_forwarder)),
+        };
+
+        Ok((runtime, event_rx))
+    }
+
+    pub fn local_device_info(&self) -> LocalDeviceInfo {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.build_local_device_info(&st)
+    }
+
+    pub fn discovery_beacon_snapshot(&self) -> DiscoveryBeacon {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .beacon
+            .clone()
+    }
+
+    pub fn permission_report(&self) -> PermissionReport {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permission_report
+            .clone()
+    }
+
+    /// Re-evaluate OS permissions and automatically construct & start `HostService` if previously
+    /// missing grants (e.g. macOS Screen Recording / Accessibility) are now granted.
+    pub async fn recheck_permissions(&self) -> Result<PermissionReport, CoreError> {
+        let report = (self.hooks.permission_checker)();
+        let can_host = can_run_host(&report);
+
+        let mut host_guard = self.host.lock().await;
+        if can_host && host_guard.is_none() {
+            let prefs = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefs
+                .clone();
+            let (svc, actual_port, port_fallback) = start_host_with_port_fallback(
+                &self.config_dir,
+                &self.identity,
+                &prefs,
+                self.hooks.as_host_start_params(),
+                true,
+                &self.raw_event_tx,
+            )
+            .await?;
+            *host_guard = Some(svc);
+
+            {
+                let mut notices = self.notices.lock().unwrap_or_else(|e| e.into_inner());
+                notices.port_fallback = port_fallback;
+            }
+
+            let updated_beacon = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.permission_report = report.clone();
+                st.effective_quic_port = actual_port;
+                st.host_active = true;
+                st.accepting_connections = true;
+                st.beacon.quic_port = actual_port;
+                st.beacon.accepting_connections = true;
+                st.beacon.clone()
+            };
+            self.push_beacon_update(updated_beacon);
+        } else {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.permission_report = report.clone();
+        }
+
+        let host_active = host_guard.is_some();
+        drop(host_guard);
+
+        emit_core_event(
+            &self.raw_event_tx,
+            CoreEvent::PermissionStatusChanged {
+                report: report.clone(),
+                host_active,
+            },
+        );
+        Ok(report)
+    }
+
+    pub fn open_permission_settings(&self) -> Result<(), CoreError> {
+        open_os_permission_settings()?;
+        Ok(())
+    }
+
+    pub fn list_raw_discovered_peers(&self) -> Vec<RawDiscoveredPeer> {
+        let local_prefix = self.identity.device_id.prefix8();
+        let guard = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|d| d.peers())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|peer| peer.beacon.device_id_prefix != local_prefix)
+            .map(RawDiscoveredPeer::from)
+            .collect()
+    }
+
+    pub async fn list_trusted_peers(&self) -> Vec<TrustedPeerInfo> {
+        let host_guard = self.host.lock().await;
+        if let Some(host) = host_guard.as_ref() {
+            return host.list_trusted_peers().await;
+        }
+        drop(host_guard);
+
+        self.load_trusted_peers_from_disk()
+    }
+
+    pub async fn revoke_trusted_peer(&self, device_id: DeviceId) -> Result<bool, CoreError> {
+        let host_guard = self.host.lock().await;
+        if let Some(host) = host_guard.as_ref() {
+            return host.revoke_trusted_peer(device_id).await;
+        }
+
+        // Keep `host_guard` held across trusted_peers.json mutation to close the TOCTOU window
+        // against a concurrent `recheck_permissions()` activating HostService from disk.
+        let mut store = TrustedPeerStore::load(self.config_dir.join("trusted_peers.json"))?;
+        let removed = store.revoke(&device_id)?;
+        let list = if removed {
+            Some(
+                store
+                    .list()
+                    .into_iter()
+                    .map(TrustedPeerInfo::from)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        drop(host_guard);
+
+        if let Some(list) = list {
+            emit_core_event(&self.raw_event_tx, CoreEvent::TrustedPeersChanged(list));
+        }
+        Ok(removed)
+    }
+
+    pub async fn submit_host_approval(
+        &self,
+        request_id: u64,
+        decision: HostApprovalDecision,
+    ) -> Result<(), CoreError> {
+        let host_guard = self.host.lock().await;
+        let host = host_guard
+            .as_ref()
+            .ok_or_else(|| CoreError::HostUnavailable("host service is not active".into()))?;
+        host.submit_approval(request_id, decision).await
+    }
+
+    pub async fn disconnect_active_host_session(&self) -> Result<(), CoreError> {
+        let host_guard = self.host.lock().await;
+        let host = host_guard
+            .as_ref()
+            .ok_or_else(|| CoreError::HostUnavailable("host service is not active".into()))?;
+        host.disconnect_active_session(SessionCloseReason::UserDisconnected)
+            .await;
+        Ok(())
+    }
+
+    pub async fn set_accepting_connections(&self, accepting: bool) -> Result<(), CoreError> {
+        let host_guard = self.host.lock().await;
+        let Some(host) = host_guard.as_ref() else {
+            return Err(CoreError::HostUnavailable(
+                "host service is gated by platform permissions".into(),
+            ));
+        };
+        host.set_accepting_connections(accepting).await?;
+        drop(host_guard);
+
+        let beacon = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.accepting_connections = accepting;
+            st.beacon.accepting_connections = accepting;
+            st.beacon.clone()
+        };
+        self.push_beacon_update(beacon);
+        Ok(())
+    }
+
+    pub fn get_preferences(&self) -> AppPreferences {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefs
+            .clone()
+    }
+
+    pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), CoreError> {
+        let allowed_roots = build_allowed_roots(&prefs)?;
+        prefs.save(&self.config_dir.join("preferences.json"))?;
+
+        let beacon = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.prefs = prefs.clone();
+            st.beacon.display_name = prefs.display_name.clone();
+            st.beacon.clone()
+        };
+        self.push_beacon_update(beacon);
+
+        let host_guard = self.host.lock().await;
+        if let Some(host) = host_guard.as_ref() {
+            host.update_live_settings(
+                prefs.display_name,
+                prefs.target_fps,
+                prefs.default_quality,
+                prefs.default_resolution,
+                prefs.clipboard_enabled,
+                Some(allowed_roots),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Return a complete point-in-time snapshot of the Host daemon state for late-attaching
+    /// IPC / GUI clients.
+    pub async fn snapshot(&self) -> HostDaemonSnapshot {
+        let host_guard = self.host.lock().await;
+        let (active_incoming, pending_approvals, trusted_peers) =
+            if let Some(host) = host_guard.as_ref() {
+                (
+                    host.active_incoming_session().await,
+                    host.pending_approval_requests().await,
+                    host.list_trusted_peers().await,
+                )
+            } else {
+                (None, Vec::new(), self.load_trusted_peers_from_disk())
+            };
+
+        let (local_info, permissions, preferences) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                self.build_local_device_info(&st),
+                st.permission_report.clone(),
+                st.prefs.clone(),
+            )
+        };
+        let notices = self
+            .notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        drop(host_guard);
+
+        HostDaemonSnapshot {
+            local_info,
+            permissions,
+            preferences,
+            port_fallback: notices.port_fallback,
+            last_elevation_notice: notices.last_elevation_notice,
+            active_incoming,
+            pending_approvals,
+            trusted_peers,
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(disc) = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            disc.shutdown();
+        }
+
+        if let Some(host) = self.host.lock().await.take() {
+            host.shutdown().await;
+        }
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.host_active = false;
+            st.accepting_connections = false;
+            st.effective_quic_port = 0;
+            st.effective_discovery_port = 0;
+            st.beacon.quic_port = 0;
+            st.beacon.accepting_connections = false;
+        }
+
+        for _ in 0..8 {
+            if self.raw_event_tx.capacity() == self.raw_event_tx.max_capacity() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let forwarder = self
+            .event_forwarder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = forwarder {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    fn build_local_device_info(&self, st: &HostDaemonState) -> LocalDeviceInfo {
+        LocalDeviceInfo {
+            device_id: self.identity.device_id.clone(),
+            short_code: self.identity.device_id.short_code(),
+            display_name: st.prefs.display_name.clone(),
+            os_kind: self.hooks.os_kind,
+            quic_port: st.effective_quic_port,
+            discovery_port: st.effective_discovery_port,
+            accepting_connections: st.accepting_connections,
+            host_active: st.host_active,
+        }
+    }
+
+    fn load_trusted_peers_from_disk(&self) -> Vec<TrustedPeerInfo> {
+        TrustedPeerStore::load(self.config_dir.join("trusted_peers.json"))
+            .map(|store| store.list().into_iter().map(TrustedPeerInfo::from).collect())
+            .unwrap_or_default()
+    }
+
+    fn push_beacon_update(&self, beacon: DiscoveryBeacon) {
+        if let Some(disc) = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            disc.update_beacon(beacon);
+        }
+    }
+}
+
+impl Drop for HostDaemonRuntime {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .event_forwarder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}

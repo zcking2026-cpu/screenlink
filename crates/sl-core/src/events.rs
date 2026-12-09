@@ -8,6 +8,8 @@ use sl_protocol::{
     TransferDirection, VideoCodecKind, VideoPipelineKind,
 };
 
+use crate::preferences::AppPreferences;
+
 /// Desktop-facing snapshot of the local node's identity and runtime status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalDeviceInfo {
@@ -19,6 +21,62 @@ pub struct LocalDeviceInfo {
     pub discovery_port: u16,
     pub accepting_connections: bool,
     pub host_active: bool,
+}
+
+/// Snapshot of the currently active incoming Host control session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveIncomingSessionInfo {
+    pub device_id: DeviceId,
+    pub display_name: String,
+    pub os_kind: OsKind,
+    pub remote_ip: String,
+    pub trusted: bool,
+}
+
+/// Notice recorded when the requested Host QUIC UDP port was in use and fell back to an ephemeral port.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortFallbackNotice {
+    pub requested: u16,
+    pub actual: u16,
+}
+
+/// Raw LAN-discovered peer entry before Controller-side `known_hosts` / `trusted_peers` enrichment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawDiscoveredPeer {
+    pub device_id_prefix: [u8; 8],
+    pub display_name: String,
+    pub os_kind: OsKind,
+    pub addr: String,
+    pub quic_port: u16,
+    pub accepting_connections: bool,
+    pub last_seen_unix_ms: u64,
+}
+
+impl From<sl_transport::DiscoveredPeer> for RawDiscoveredPeer {
+    fn from(peer: sl_transport::DiscoveredPeer) -> Self {
+        Self {
+            device_id_prefix: peer.beacon.device_id_prefix,
+            display_name: peer.beacon.display_name,
+            os_kind: peer.beacon.os_kind,
+            addr: peer.addr.to_string(),
+            quic_port: peer.beacon.quic_port,
+            accepting_connections: peer.beacon.accepting_connections,
+            last_seen_unix_ms: peer.last_seen_unix_ms,
+        }
+    }
+}
+
+/// Complete point-in-time state snapshot of [`crate::HostDaemonRuntime`] for IPC/GUI hydration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDaemonSnapshot {
+    pub local_info: LocalDeviceInfo,
+    pub permissions: PermissionReport,
+    pub preferences: AppPreferences,
+    pub port_fallback: Option<PortFallbackNotice>,
+    pub last_elevation_notice: Option<String>,
+    pub active_incoming: Option<ActiveIncomingSessionInfo>,
+    pub pending_approvals: Vec<HostApprovalRequest>,
+    pub trusted_peers: Vec<TrustedPeerInfo>,
 }
 
 /// Desktop-facing representation of a peer discovered over LAN UDP multicast/broadcast.
@@ -267,6 +325,9 @@ pub enum CoreEvent {
     HostApprovalExpired {
         request_id: u64,
         device_id: DeviceId,
+    },
+    HostApprovalResolved {
+        request_id: u64,
     },
     HostSessionConnected {
         device_id: DeviceId,

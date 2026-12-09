@@ -1,0 +1,655 @@
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sl_capture::{MockCapturer, MockCursorCapturer};
+use sl_clipboard::MockClipboard;
+use sl_core::{
+    AppPreferences, ControllerRuntime, ControllerRuntimeHooks, ControllerSessionState, CoreError,
+    CoreEvent, HostApprovalDecision, HostConfirmAction, HostDaemonRuntime, HostRuntimeHooks,
+    ManualClock, PortFallbackNotice, RawDiscoveredPeer, SystemClock,
+};
+use sl_input::MockInjector;
+use sl_protocol::{
+    DisplayInfo, OsKind, PermissionReport, PhysicalKeyCode, SessionCloseReason,
+};
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+
+fn default_displays() -> Vec<DisplayInfo> {
+    vec![DisplayInfo {
+        id: 0,
+        name: "Primary".to_string(),
+        width_px: 256,
+        height_px: 192,
+        logical_width: 256,
+        logical_height: 192,
+        scale_factor: 1.0,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        refresh_hz: Some(60),
+    }]
+}
+
+fn granted_permissions() -> PermissionReport {
+    PermissionReport {
+        screen_recording_granted: true,
+        accessibility_granted: true,
+        wayland_host_blocked: false,
+        guidance: None,
+    }
+}
+
+async fn recv_event_matching<F, T>(
+    rx: &mut mpsc::Receiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> Option<T>
+where
+    F: FnMut(&CoreEvent) -> Option<T>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        match tokio::time::timeout(deadline - now, rx.recv()).await {
+            Ok(Some(ev)) => {
+                if let Some(found) = pred(&ev) {
+                    return Some(found);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_service_pending_approvals_recomputes_remaining_expiry_and_emits_resolved() {
+    let host_dir = tempdir().unwrap();
+    let ctrl_dir = tempdir().unwrap();
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let mut host_prefs = AppPreferences::for_test(host_dir.path());
+    host_prefs.display_name = "Split-Host".into();
+
+    let (host_daemon, mut host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        host_prefs,
+        HostRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::clone(&clock) as Arc<dyn sl_core::Clock>,
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start HostDaemonRuntime");
+
+    let mut ctrl_prefs = AppPreferences::for_test(ctrl_dir.path());
+    ctrl_prefs.display_name = "Split-Controller".into();
+
+    let (controller, _ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.path().to_path_buf(),
+        ctrl_prefs,
+        ControllerRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::clone(&clock) as Arc<dyn sl_core::Clock>,
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ControllerRuntime");
+
+    let host_port = host_daemon.local_device_info().quic_port;
+    assert_ne!(host_port, 0);
+    let controller_device_id = controller.local_device_info().device_id;
+
+    let session = controller
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("controller connect_manual");
+    assert_eq!(
+        session.state(),
+        ControllerSessionState::PendingHostIdentityConfirmation
+    );
+
+    let confirm_task = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move {
+            session
+                .confirm_host_identity(HostConfirmAction::ConfirmFirstUse)
+                .await
+        }
+    });
+
+    let req = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostDaemonRuntime should emit HostApprovalRequested");
+    assert_eq!(req.expires_in_secs, 60);
+    assert_eq!(req.device_id, controller_device_id);
+
+    // Advance ManualClock by 17 seconds and verify snapshot recomputes expires_in_secs == 43.
+    clock.advance_ms(17_000);
+    let snap_pending = host_daemon.snapshot().await;
+    assert_eq!(snap_pending.pending_approvals.len(), 1);
+    assert_eq!(snap_pending.pending_approvals[0].request_id, req.request_id);
+    assert_eq!(snap_pending.pending_approvals[0].expires_in_secs, 43);
+    assert!(snap_pending.active_incoming.is_none());
+
+    host_daemon
+        .submit_host_approval(req.request_id, HostApprovalDecision::AllowAndTrust)
+        .await
+        .expect("submit AllowAndTrust");
+
+    let resolved_id = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalResolved { request_id } => Some(*request_id),
+        _ => None,
+    })
+    .await
+    .expect("HostDaemonRuntime should emit HostApprovalResolved");
+    assert_eq!(resolved_id, req.request_id);
+
+    confirm_task
+        .await
+        .expect("confirm task join")
+        .expect("confirm_host_identity should succeed");
+    assert_eq!(session.state(), ControllerSessionState::Active);
+
+    let snap_active = host_daemon.snapshot().await;
+    assert!(snap_active.pending_approvals.is_empty());
+    let active = snap_active
+        .active_incoming
+        .expect("snapshot should expose active incoming session");
+    assert_eq!(active.device_id, controller_device_id);
+    assert_eq!(active.display_name, "Split-Controller");
+    assert_eq!(active.os_kind, OsKind::MacOS);
+    assert_eq!(active.remote_ip, "127.0.0.1");
+    assert!(active.trusted);
+    assert!(
+        snap_active
+            .trusted_peers
+            .iter()
+            .any(|p| p.device_id == controller_device_id),
+        "trusted_peers should include controller after AllowAndTrust"
+    );
+
+    // Verify controller.enrich_discovered_peers enriches known & trusted remote host cleanly.
+    let host_info = host_daemon.local_device_info();
+    let mut trusted_set = HashSet::new();
+    trusted_set.insert(host_info.device_id.clone());
+    let enriched = controller.enrich_discovered_peers(
+        vec![RawDiscoveredPeer {
+            device_id_prefix: host_info.device_id.prefix8(),
+            display_name: host_info.display_name.clone(),
+            os_kind: host_info.os_kind,
+            addr: format!("127.0.0.1:{host_port}"),
+            quic_port: host_port,
+            accepting_connections: true,
+            last_seen_unix_ms: 1_700_000_017_000,
+        }],
+        &trusted_set,
+    );
+    assert_eq!(enriched.len(), 1);
+    assert_eq!(enriched[0].known_device_id, Some(host_info.device_id));
+    assert!(enriched[0].is_known_host);
+    assert!(enriched[0].is_trusted);
+    assert_eq!(
+        enriched[0].device_id_prefix_hex,
+        hex::encode(enriched[0].device_id_prefix)
+    );
+
+    controller.shutdown().await;
+    host_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn split_controller_rejects_self_connection_with_shared_identity() {
+    let shared_dir = tempdir().unwrap();
+
+    let (host_daemon, _host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        shared_dir.path().to_path_buf(),
+        AppPreferences::for_test(shared_dir.path()),
+        HostRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start HostDaemonRuntime");
+
+    let (controller, _ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        shared_dir.path().to_path_buf(),
+        AppPreferences::for_test(shared_dir.path()),
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ControllerRuntime on same config_dir");
+
+    let host_info = host_daemon.local_device_info();
+    let ctrl_info = controller.local_device_info();
+    assert_eq!(host_info.device_id, ctrl_info.device_id);
+    assert_eq!(ctrl_info.quic_port, 0);
+    assert_eq!(ctrl_info.discovery_port, 0);
+    assert!(!ctrl_info.accepting_connections);
+    assert!(!ctrl_info.host_active);
+
+    let local_prefix = host_info.device_id.prefix8();
+    let mut remote_prefix = local_prefix;
+    remote_prefix[0] ^= 0xFF;
+
+    let enriched = controller.enrich_discovered_peers(
+        vec![
+            RawDiscoveredPeer {
+                device_id_prefix: local_prefix,
+                display_name: "Local-Self".into(),
+                os_kind: OsKind::Windows,
+                addr: format!("127.0.0.1:{}", host_info.quic_port),
+                quic_port: host_info.quic_port,
+                accepting_connections: true,
+                last_seen_unix_ms: 1_700_000_000_000,
+            },
+            RawDiscoveredPeer {
+                device_id_prefix: remote_prefix,
+                display_name: "Remote-Host".into(),
+                os_kind: OsKind::MacOS,
+                addr: "192.168.1.50:27890".into(),
+                quic_port: 27890,
+                accepting_connections: true,
+                last_seen_unix_ms: 1_700_000_000_500,
+            },
+        ],
+        &HashSet::new(),
+    );
+
+    assert_eq!(enriched.len(), 1);
+    assert_eq!(enriched[0].device_id_prefix, remote_prefix);
+    assert_eq!(enriched[0].display_name, "Remote-Host");
+
+    let self_err = controller
+        .connect_manual(format!("127.0.0.1:{}", host_info.quic_port), 4096)
+        .await
+        .err()
+        .expect("self connection must be rejected");
+    assert!(
+        matches!(self_err, CoreError::SelfConnectionNotAllowed),
+        "expected SelfConnectionNotAllowed, got {self_err:?}"
+    );
+
+    controller.shutdown().await;
+    host_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn controller_passive_discovery_toggle_does_not_affect_active_sessions() {
+    let host_dir = tempdir().unwrap();
+    let ctrl_dir = tempdir().unwrap();
+
+    let (host_daemon, mut host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        AppPreferences::for_test(host_dir.path()),
+        HostRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start HostDaemonRuntime");
+
+    let (controller, _ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.path().to_path_buf(),
+        AppPreferences::for_test(ctrl_dir.path()),
+        ControllerRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ControllerRuntime");
+
+    let host_port = host_daemon.local_device_info().quic_port;
+    let session = controller
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("connect_manual");
+
+    let confirm_task = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move {
+            session
+                .confirm_host_identity(HostConfirmAction::ConfirmFirstUse)
+                .await
+        }
+    });
+
+    let req = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostApprovalRequested");
+    host_daemon
+        .submit_host_approval(req.request_id, HostApprovalDecision::AllowOnce)
+        .await
+        .unwrap();
+    confirm_task.await.unwrap().unwrap();
+    assert_eq!(session.state(), ControllerSessionState::Active);
+
+    assert!(!controller.is_passive_discovery_enabled());
+    assert_eq!(controller.local_device_info().discovery_port, 0);
+
+    controller.set_passive_discovery_enabled(true);
+    assert!(controller.is_passive_discovery_enabled());
+    let enabled_port = controller.local_device_info().discovery_port;
+    assert_ne!(enabled_port, 0);
+    assert_eq!(session.state(), ControllerSessionState::Active);
+
+    // update_local_preferences(persist_to_disk = false) updates memory without creating preferences.json.
+    let prefs_path = ctrl_dir.path().join("preferences.json");
+    let mut updated_prefs = controller.get_preferences();
+    updated_prefs.display_name = "InMemory-Only".into();
+    controller
+        .update_local_preferences(updated_prefs.clone(), false)
+        .expect("in-memory update_local_preferences");
+    assert_eq!(controller.get_preferences().display_name, "InMemory-Only");
+    assert!(
+        !prefs_path.exists(),
+        "persist_to_disk=false must not write preferences.json"
+    );
+
+    // update_local_preferences(persist_to_disk = true) writes preferences.json and restarts
+    // passive discovery when discovery_port changes while enabled.
+    let probe_udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).unwrap();
+    let new_discovery_port = probe_udp.local_addr().unwrap().port();
+    drop(probe_udp);
+
+    updated_prefs.display_name = "Persisted-Offline".into();
+    updated_prefs.discovery_port = new_discovery_port;
+    controller
+        .update_local_preferences(updated_prefs, true)
+        .expect("persisted update_local_preferences");
+    assert!(prefs_path.exists());
+    assert_eq!(
+        AppPreferences::load_or_default(&prefs_path)
+            .unwrap()
+            .display_name,
+        "Persisted-Offline"
+    );
+    assert!(controller.is_passive_discovery_enabled());
+    assert_ne!(controller.local_device_info().discovery_port, 0);
+    assert_eq!(session.state(), ControllerSessionState::Active);
+
+    controller.set_passive_discovery_enabled(false);
+    assert!(!controller.is_passive_discovery_enabled());
+    assert_eq!(controller.local_device_info().discovery_port, 0);
+    assert_eq!(session.state(), ControllerSessionState::Active);
+    assert!(controller.list_passive_discovered_peers().is_empty());
+
+    controller
+        .close_controller_session(session.session_id(), SessionCloseReason::UserDisconnected)
+        .await
+        .expect("close active controller session");
+    assert!(controller.list_controller_sessions().is_empty());
+
+    controller.shutdown().await;
+    host_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_daemon_snapshot_captures_notices_reject_resolved_hotstart_and_revoke() {
+    // 1) Port fallback notice is immediately available in snapshot() before draining event_rx.
+    let occupied_udp =
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let occupied_port = occupied_udp.local_addr().unwrap().port();
+
+    let host_dir = tempdir().unwrap();
+    let ctrl_dir = tempdir().unwrap();
+
+    let mut host_prefs = AppPreferences::for_test(host_dir.path());
+    host_prefs.display_name = "Fallback-Host".into();
+    host_prefs.quic_port = occupied_port;
+
+    let injector = Arc::new(Mutex::new(MockInjector::new()));
+    let inj_for_factory = Arc::clone(&injector);
+
+    let (host_daemon, mut host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        host_prefs,
+        HostRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(move || {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(Arc::clone(&inj_for_factory)),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start HostDaemonRuntime with port collision");
+
+    let actual_port = host_daemon.local_device_info().quic_port;
+    assert_ne!(actual_port, 0);
+    assert_ne!(actual_port, occupied_port);
+    let initial_snap = host_daemon.snapshot().await;
+    assert_eq!(
+        initial_snap.port_fallback,
+        Some(PortFallbackNotice {
+            requested: occupied_port,
+            actual: actual_port,
+        })
+    );
+    assert!(initial_snap.last_elevation_notice.is_none());
+
+    // 2) Reject emits HostApprovalResolved { request_id } and clears pending_approvals.
+    let (controller, _ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.path().to_path_buf(),
+        AppPreferences::for_test(ctrl_dir.path()),
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Linux,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ControllerRuntime");
+
+    let session_reject = controller
+        .connect_manual(format!("127.0.0.1:{actual_port}"), 4096)
+        .await
+        .expect("connect for reject");
+    let reject_confirm = tokio::spawn({
+        let s = Arc::clone(&session_reject);
+        async move { s.confirm_host_identity(HostConfirmAction::ConfirmFirstUse).await }
+    });
+    let req_reject = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostApprovalRequested for reject");
+
+    host_daemon
+        .submit_host_approval(req_reject.request_id, HostApprovalDecision::Reject)
+        .await
+        .expect("submit Reject");
+
+    let resolved_reject =
+        recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::HostApprovalResolved { request_id } => Some(*request_id),
+            _ => None,
+        })
+        .await
+        .expect("Reject must also emit HostApprovalResolved");
+    assert_eq!(resolved_reject, req_reject.request_id);
+    assert!(host_daemon.snapshot().await.pending_approvals.is_empty());
+    let _ = reject_confirm.await;
+
+    // 3) InputElevationRequired is intercepted and persisted in snapshot().last_elevation_notice,
+    //    and revoke_trusted_peer disconnects active incoming session cleanly.
+    let ctrl2_dir = tempdir().unwrap();
+    let (controller2, _ctrl2_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl2_dir.path().to_path_buf(),
+        AppPreferences::for_test(ctrl2_dir.path()),
+        ControllerRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start second ControllerRuntime");
+    let ctrl2_id = controller2.local_device_info().device_id;
+
+    let session2 = controller2
+        .connect_manual(format!("127.0.0.1:{actual_port}"), 4096)
+        .await
+        .expect("connect ctrl2");
+    let confirm2 = tokio::spawn({
+        let s = Arc::clone(&session2);
+        async move { s.confirm_host_identity(HostConfirmAction::ConfirmFirstUse).await }
+    });
+    let req2 = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::HostApprovalRequested(r) => Some(r.clone()),
+        _ => None,
+    })
+    .await
+    .expect("HostApprovalRequested for ctrl2");
+    host_daemon
+        .submit_host_approval(req2.request_id, HostApprovalDecision::AllowAndTrust)
+        .await
+        .expect("AllowAndTrust ctrl2");
+    confirm2.await.unwrap().unwrap();
+
+    injector.lock().unwrap().set_simulate_elevation_error(true);
+    session2
+        .send_key_event(PhysicalKeyCode(0x04), true)
+        .await
+        .expect("send key event");
+    let elev_msg = recv_event_matching(&mut host_ev_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::InputElevationRequired { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await
+    .expect("InputElevationRequired event");
+    assert_eq!(
+        host_daemon.snapshot().await.last_elevation_notice,
+        Some(elev_msg)
+    );
+
+    assert!(host_daemon.revoke_trusted_peer(ctrl2_id).await.unwrap());
+    let snap_after_revoke = host_daemon.snapshot().await;
+    assert!(snap_after_revoke.active_incoming.is_none());
+    assert!(snap_after_revoke.trusted_peers.is_empty());
+
+    // 4) Permission-gated HostDaemonRuntime hot-starts HostService on recheck_permissions().
+    let gated_dir = tempdir().unwrap();
+    let granted = Arc::new(AtomicBool::new(false));
+    let granted_cb = Arc::clone(&granted);
+    let (gated_host, _gated_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        gated_dir.path().to_path_buf(),
+        AppPreferences::for_test(gated_dir.path()),
+        HostRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(move || {
+                let ok = granted_cb.load(Ordering::SeqCst);
+                sl_capture::evaluate_permission_report(OsKind::MacOS, ok, ok, None)
+            }),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start permission-gated HostDaemonRuntime");
+
+    assert!(!gated_host.local_device_info().host_active);
+    assert_eq!(gated_host.local_device_info().quic_port, 0);
+
+    granted.store(true, Ordering::SeqCst);
+    let report = gated_host
+        .recheck_permissions()
+        .await
+        .expect("recheck_permissions");
+    assert!(report.screen_recording_granted && report.accessibility_granted);
+    assert!(gated_host.local_device_info().host_active);
+    assert_ne!(gated_host.local_device_info().quic_port, 0);
+
+    gated_host.shutdown().await;
+    controller2.shutdown().await;
+    controller.shutdown().await;
+    host_daemon.shutdown().await;
+    drop(occupied_udp);
+}

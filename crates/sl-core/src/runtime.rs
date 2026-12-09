@@ -25,7 +25,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::controller::{ControllerConfig, ControllerSession};
 use crate::events::{
     emit_core_event, CoreEvent, DiscoveredPeerInfo, HostApprovalDecision, LocalDeviceInfo,
-    TrustedPeerInfo, CORE_EVENT_CHANNEL_CAPACITY,
+    PortFallbackNotice, TrustedPeerInfo, CORE_EVENT_CHANNEL_CAPACITY,
 };
 use crate::host::{HostBackends, HostService, HostServiceConfig};
 use crate::preferences::AppPreferences;
@@ -62,30 +62,48 @@ impl CoreRuntimeHooks {
             shared_link_rate_limit_bps: None,
             clock: Arc::new(SystemClock::new()),
             permission_checker: Arc::new(check_platform_permissions),
-            host_backend_factory: Arc::new(|| {
-                let mut capturer = default_platform_capturer()?;
-                let displays = capturer.list_displays().unwrap_or_default();
-                let cursor_capturer = default_platform_cursor_capturer();
-                let injector: Box<dyn InputInjector> =
-                    Box::new(EnigoInjector::with_displays(displays)?);
-                let clipboard: Box<dyn ClipboardBackend> = match ArboardClipboard::new() {
-                    Ok(c) => Box::new(c),
-                    Err(err) => {
-                        warn!(%err, "failed to initialize OS clipboard for Host; falling back to mock");
-                        Box::new(MockClipboard::new())
-                    }
-                };
-                Ok((capturer, cursor_capturer, injector, clipboard))
-            }),
-            controller_clipboard_factory: Arc::new(|| match ArboardClipboard::new() {
-                Ok(c) => Box::new(c),
-                Err(err) => {
-                    warn!(%err, "failed to initialize OS clipboard for Controller; falling back to mock");
-                    Box::new(MockClipboard::new())
-                }
-            }),
+            host_backend_factory: default_host_backend_factory(),
+            controller_clipboard_factory: default_controller_clipboard_factory(),
         }
     }
+
+    pub(crate) fn as_host_start_params(&self) -> HostStartParams<'_> {
+        HostStartParams {
+            os_kind: self.os_kind,
+            bind_ip: self.bind_ip,
+            shared_link_rate_limit_bps: self.shared_link_rate_limit_bps,
+            clock: &self.clock,
+            host_backend_factory: &self.host_backend_factory,
+        }
+    }
+}
+
+pub(crate) fn default_host_backend_factory() -> HostBackendFactory {
+    Arc::new(|| {
+        let mut capturer = default_platform_capturer()?;
+        let displays = capturer.list_displays().unwrap_or_default();
+        let cursor_capturer = default_platform_cursor_capturer();
+        let injector: Box<dyn InputInjector> = Box::new(EnigoInjector::with_displays(displays)?);
+        let clipboard: Box<dyn ClipboardBackend> = match ArboardClipboard::new() {
+            Ok(c) => Box::new(c),
+            Err(err) => {
+                warn!(%err, "failed to initialize OS clipboard for Host; falling back to mock");
+                Box::new(MockClipboard::new())
+            }
+        };
+        Ok((capturer, cursor_capturer, injector, clipboard))
+    })
+}
+
+pub(crate) fn default_controller_clipboard_factory(
+) -> Arc<dyn Fn() -> Box<dyn ClipboardBackend> + Send + Sync> {
+    Arc::new(|| match ArboardClipboard::new() {
+        Ok(c) => Box::new(c),
+        Err(err) => {
+            warn!(%err, "failed to initialize OS clipboard for Controller; falling back to mock");
+            Box::new(MockClipboard::new())
+        }
+    })
 }
 
 struct RuntimeState {
@@ -155,13 +173,13 @@ impl CoreRuntime {
                 &config_dir,
                 &identity,
                 &prefs,
-                &hooks,
+                hooks.as_host_start_params(),
                 true,
                 &event_tx,
             )
             .await
             {
-                Ok((svc, actual_port)) => (Some(svc), actual_port),
+                Ok((svc, actual_port, _)) => (Some(svc), actual_port),
                 Err(err) => {
                     warn!(%err, "failed to start native HostService; continuing in Controller-only mode");
                     (None, 0)
@@ -185,25 +203,7 @@ impl CoreRuntime {
         };
 
         let (discovery_opt, effective_discovery_port) = if hooks.enable_discovery {
-            match LanDiscoveryService::start(beacon.clone(), prefs.discovery_port) {
-                Ok(svc) => {
-                    let port = svc.local_addr().port();
-                    (Some(svc), port)
-                }
-                Err(err) => {
-                    warn!(%err, requested_port = prefs.discovery_port, "LAN discovery bind failed; trying ephemeral port");
-                    match LanDiscoveryService::start(beacon.clone(), 0) {
-                        Ok(svc) => {
-                            let port = svc.local_addr().port();
-                            (Some(svc), port)
-                        }
-                        Err(err2) => {
-                            warn!(%err2, "LAN discovery unavailable; manual IP connect remains active");
-                            (None, 0)
-                        }
-                    }
-                }
-            }
+            start_active_discovery(beacon.clone(), prefs.discovery_port)
         } else {
             (None, 0)
         };
@@ -276,11 +276,11 @@ impl CoreRuntime {
                 .unwrap_or_else(|e| e.into_inner())
                 .prefs
                 .clone();
-            let (svc, actual_port) = start_host_with_port_fallback(
+            let (svc, actual_port, _) = start_host_with_port_fallback(
                 &self.config_dir,
                 &self.identity,
                 &prefs,
-                &self.hooks,
+                self.hooks.as_host_start_params(),
                 true,
                 &self.event_tx,
             )
@@ -635,11 +635,11 @@ impl CoreRuntime {
     }
 }
 
-fn can_run_host(report: &PermissionReport) -> bool {
+pub(crate) fn can_run_host(report: &PermissionReport) -> bool {
     report.screen_recording_granted && report.accessibility_granted && !report.wayland_host_blocked
 }
 
-fn build_allowed_roots(prefs: &AppPreferences) -> Result<AllowedRootsPolicy, CoreError> {
+pub(crate) fn build_allowed_roots(prefs: &AppPreferences) -> Result<AllowedRootsPolicy, CoreError> {
     if !prefs.receive_dir.exists() {
         std::fs::create_dir_all(&prefs.receive_dir)?;
     }
@@ -658,20 +658,53 @@ fn build_allowed_roots(prefs: &AppPreferences) -> Result<AllowedRootsPolicy, Cor
     )?)
 }
 
-async fn start_host_with_port_fallback(
+pub(crate) fn start_active_discovery(
+    beacon: DiscoveryBeacon,
+    requested_port: u16,
+) -> (Option<LanDiscoveryService>, u16) {
+    match LanDiscoveryService::start(beacon.clone(), requested_port) {
+        Ok(svc) => {
+            let port = svc.local_addr().port();
+            (Some(svc), port)
+        }
+        Err(err) => {
+            warn!(%err, requested_port, "LAN discovery bind failed; trying ephemeral port");
+            match LanDiscoveryService::start(beacon, 0) {
+                Ok(svc) => {
+                    let port = svc.local_addr().port();
+                    (Some(svc), port)
+                }
+                Err(err2) => {
+                    warn!(%err2, "LAN discovery unavailable; manual IP connect remains active");
+                    (None, 0)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct HostStartParams<'a> {
+    pub os_kind: OsKind,
+    pub bind_ip: IpAddr,
+    pub shared_link_rate_limit_bps: Option<u64>,
+    pub clock: &'a Arc<dyn Clock>,
+    pub host_backend_factory: &'a HostBackendFactory,
+}
+
+pub(crate) async fn start_host_with_port_fallback(
     config_dir: &Path,
     identity: &DeviceIdentity,
     prefs: &AppPreferences,
-    hooks: &CoreRuntimeHooks,
+    params: HostStartParams<'_>,
     accepting: bool,
     event_tx: &mpsc::Sender<CoreEvent>,
-) -> Result<(HostService, u16), CoreError> {
+) -> Result<(HostService, u16, Option<PortFallbackNotice>), CoreError> {
     let requested_port = prefs.quic_port;
     let mut fallback_port: Option<u16> = None;
     let transport = match QuicTransport::bind(
         QuicTransportConfig {
-            bind_addr: SocketAddr::new(hooks.bind_ip, requested_port),
-            shared_link_rate_limit_bps: hooks.shared_link_rate_limit_bps,
+            bind_addr: SocketAddr::new(params.bind_ip, requested_port),
+            shared_link_rate_limit_bps: params.shared_link_rate_limit_bps,
         },
         identity,
     ) {
@@ -684,8 +717,8 @@ async fn start_host_with_port_fallback(
             );
             let fallback = QuicTransport::bind(
                 QuicTransportConfig {
-                    bind_addr: SocketAddr::new(hooks.bind_ip, 0),
-                    shared_link_rate_limit_bps: hooks.shared_link_rate_limit_bps,
+                    bind_addr: SocketAddr::new(params.bind_ip, 0),
+                    shared_link_rate_limit_bps: params.shared_link_rate_limit_bps,
                 },
                 identity,
             )?;
@@ -696,7 +729,7 @@ async fn start_host_with_port_fallback(
     };
 
     let actual_port = transport.local_addr()?.port();
-    let (capturer, cursor_capturer, injector, clipboard) = (hooks.host_backend_factory)()?;
+    let (capturer, cursor_capturer, injector, clipboard) = (params.host_backend_factory)()?;
     let trusted_store = TrustedPeerStore::load(config_dir.join("trusted_peers.json"))?;
     let allowed_roots = build_allowed_roots(prefs)?;
 
@@ -704,7 +737,7 @@ async fn start_host_with_port_fallback(
         HostServiceConfig {
             identity: identity.clone(),
             display_name: prefs.display_name.clone(),
-            os_kind: hooks.os_kind,
+            os_kind: params.os_kind,
             accepting_connections: accepting,
             initial_target_fps: prefs.target_fps,
             initial_quality: prefs.default_quality,
@@ -722,21 +755,25 @@ async fn start_host_with_port_fallback(
             cursor_capturer,
             injector,
             clipboard,
-            clock: Arc::clone(&hooks.clock),
+            clock: Arc::clone(params.clock),
         },
         event_tx.clone(),
     )
     .await?;
 
-    if let Some(actual) = fallback_port {
+    let port_fallback = fallback_port.map(|actual| PortFallbackNotice {
+        requested: requested_port,
+        actual,
+    });
+    if let Some(ref notice) = port_fallback {
         emit_core_event(
             event_tx,
             CoreEvent::HostPortFallback {
-                requested: requested_port,
-                actual,
+                requested: notice.requested,
+                actual: notice.actual,
             },
         );
     }
 
-    Ok((host, actual_port))
+    Ok((host, actual_port, port_fallback))
 }
