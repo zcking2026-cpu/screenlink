@@ -1,0 +1,859 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sl_capture::{MockCapturer, MockCursorCapturer};
+use sl_clipboard::MockClipboard;
+use sl_core::{
+    AppPreferences, CoreEvent, HostApprovalRequest, HostDaemonRuntime, HostRuntimeHooks,
+    SystemClock, TransferItemState, TransferProgressEvent,
+};
+use sl_host_ipc::{
+    acquire_hostd_lock, choose_unix_socket_path_for_test, ipc_metadata_path, read_ipc_frame,
+    write_ipc_frame, write_ipc_metadata_atomic, HostClientNotification, HostIpcClient,
+    HostIpcConnection, HostIpcError, HostIpcEvent, HostIpcServer, HostIpcStreamItem,
+    IpcClientFrame, IpcClientKind, IpcEndpoint, IpcMetadata, IpcRequest, IpcResponsePayload,
+    IpcServerFrame, IPC_PROTOCOL_VERSION,
+};
+use sl_input::MockInjector;
+use sl_protocol::{DeviceId, DisplayInfo, OsKind, PermissionReport, TransferDirection};
+use tempfile::tempdir;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, Notify};
+
+fn default_displays() -> Vec<DisplayInfo> {
+    vec![DisplayInfo {
+        id: 0,
+        name: "Primary".to_string(),
+        width_px: 256,
+        height_px: 192,
+        logical_width: 256,
+        logical_height: 192,
+        scale_factor: 1.0,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        refresh_hz: Some(60),
+    }]
+}
+
+fn granted_permissions() -> PermissionReport {
+    PermissionReport {
+        screen_recording_granted: true,
+        accessibility_granted: true,
+        wayland_host_blocked: false,
+        guidance: None,
+    }
+}
+
+async fn start_test_host_runtime(
+    dir: &Path,
+) -> (Arc<HostDaemonRuntime>, mpsc::Receiver<CoreEvent>) {
+    let mut prefs = AppPreferences::for_test(dir);
+    prefs.display_name = "IPC-Test-Host".into();
+
+    let (runtime, ev_rx) = HostDaemonRuntime::start_with_hooks(
+        dir.to_path_buf(),
+        prefs,
+        HostRuntimeHooks {
+            os_kind: OsKind::current(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start test HostDaemonRuntime");
+
+    (Arc::new(runtime), ev_rx)
+}
+
+trait RawIpcStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> RawIpcStream for T {}
+
+async fn connect_raw_endpoint(endpoint: &IpcEndpoint) -> Box<dyn RawIpcStream> {
+    match endpoint {
+        IpcEndpoint::Tcp(addr) => {
+            let stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect raw TCP IPC stream");
+            let _ = stream.set_nodelay(true);
+            Box::new(stream)
+        }
+        IpcEndpoint::Unix(path) => {
+            #[cfg(unix)]
+            {
+                let stream = tokio::net::UnixStream::connect(path)
+                    .await
+                    .expect("connect raw Unix IPC stream");
+                Box::new(stream)
+            }
+            #[cfg(not(unix))]
+            {
+                panic!("unexpected Unix endpoint on non-Unix platform: {path:?}");
+            }
+        }
+    }
+}
+
+async fn wait_until<F>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn auth_rejects_wrong_token_and_wrong_protocol_version() {
+    let dir = tempdir().unwrap();
+    let (runtime, ev_rx) = start_test_host_runtime(dir.path()).await;
+    let (server, _shutdown_rx) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        None,
+    )
+    .await
+    .expect("start HostIpcServer");
+
+    let meta = server.metadata().clone();
+
+    // 1. Wrong auth token gets AuthErr and closed connection.
+    {
+        let mut stream = connect_raw_endpoint(&meta.endpoint).await;
+        write_ipc_frame(
+            &mut stream,
+            &IpcClientFrame::Auth {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                auth_token: "0".repeat(meta.auth_token.len()),
+                client_kind: IpcClientKind::DesktopGui,
+                subscribe_events: true,
+            },
+        )
+        .await
+        .expect("send bad token auth");
+
+        let reply: IpcServerFrame = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_ipc_frame(&mut stream),
+        )
+        .await
+        .expect("auth reply timeout")
+        .expect("read AuthErr frame");
+
+        assert!(
+            matches!(reply, IpcServerFrame::AuthErr { .. }),
+            "expected AuthErr for bad token, got {reply:?}"
+        );
+
+        let next: Result<IpcServerFrame, HostIpcError> = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_ipc_frame(&mut stream),
+        )
+        .await
+        .expect("close timeout");
+        assert!(
+            next.is_err(),
+            "connection must close after AuthErr, got {next:?}"
+        );
+    }
+
+    // 2. Wrong protocol version gets AuthErr and closed connection.
+    {
+        let mut stream = connect_raw_endpoint(&meta.endpoint).await;
+        write_ipc_frame(
+            &mut stream,
+            &IpcClientFrame::Auth {
+                protocol_version: 999,
+                auth_token: meta.auth_token.clone(),
+                client_kind: IpcClientKind::Cli,
+                subscribe_events: false,
+            },
+        )
+        .await
+        .expect("send wrong protocol version auth");
+
+        let reply: IpcServerFrame = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_ipc_frame(&mut stream),
+        )
+        .await
+        .expect("auth reply timeout")
+        .expect("read AuthErr frame");
+
+        assert!(
+            matches!(reply, IpcServerFrame::AuthErr { .. }),
+            "expected AuthErr for wrong protocol version, got {reply:?}"
+        );
+
+        let next: Result<IpcServerFrame, HostIpcError> = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_ipc_frame(&mut stream),
+        )
+        .await
+        .expect("close timeout");
+        assert!(
+            next.is_err(),
+            "connection must close after protocol mismatch AuthErr, got {next:?}"
+        );
+    }
+
+    assert_eq!(server.gui_subscriber_count(), 0);
+    server.shutdown().await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
+    let dir = tempdir().unwrap();
+    let (runtime, ev_rx) = start_test_host_runtime(dir.path()).await;
+    let (server, _shutdown_rx) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        None,
+    )
+    .await
+    .expect("start HostIpcServer");
+
+    assert_eq!(server.gui_subscriber_count(), 0);
+
+    let (mut gui_conn, initial_snap, daemon_pid, binary_version) =
+        HostIpcConnection::connect(dir.path(), IpcClientKind::DesktopGui, true)
+            .await
+            .expect("connect DesktopGui subscriber");
+    assert_eq!(daemon_pid, std::process::id());
+    assert!(!binary_version.is_empty());
+    assert!(initial_snap.local_info.accepting_connections);
+    assert_eq!(server.gui_subscriber_count(), 1);
+
+    // CLI subscriber should NOT increment gui_subscriber_count.
+    let (cli_conn, _, _, _) = HostIpcConnection::connect(dir.path(), IpcClientKind::Cli, true)
+        .await
+        .expect("connect Cli subscriber");
+    assert_eq!(server.gui_subscriber_count(), 1);
+
+    // Toggle accepting_connections via RPC and observe HostStateChanged broadcast.
+    let ack = cli_conn
+        .request(IpcRequest::SetAcceptingConnections { accepting: false })
+        .await
+        .expect("SetAcceptingConnections RPC");
+    assert_eq!(ack, IpcResponsePayload::Ack);
+
+    let item = tokio::time::timeout(Duration::from_secs(3), gui_conn.recv_event())
+        .await
+        .expect("recv_event timeout")
+        .expect("expected HostStateChanged event");
+    match item {
+        HostIpcStreamItem::Event(HostIpcEvent::HostStateChanged(snap)) => {
+            assert!(
+                !snap.local_info.accepting_connections,
+                "HostStateChanged snapshot must reflect accepting_connections == false"
+            );
+        }
+        other => panic!("expected HostStateChanged, got {other:?}"),
+    }
+
+    // Exercise GetSnapshot and GetPreferences RPCs.
+    let snap_resp = gui_conn
+        .request(IpcRequest::GetSnapshot)
+        .await
+        .expect("GetSnapshot RPC");
+    match snap_resp {
+        IpcResponsePayload::Snapshot(snap) => {
+            assert!(!snap.local_info.accepting_connections);
+        }
+        other => panic!("expected Snapshot payload, got {other:?}"),
+    }
+
+    let prefs_resp = gui_conn
+        .request(IpcRequest::GetPreferences)
+        .await
+        .expect("GetPreferences RPC");
+    let mut prefs = match prefs_resp {
+        IpcResponsePayload::Preferences(p) => p,
+        other => panic!("expected Preferences payload, got {other:?}"),
+    };
+    prefs.display_name = "Updated-IPC-Host".into();
+    assert_eq!(
+        gui_conn
+            .request(IpcRequest::UpdatePreferences { prefs })
+            .await
+            .expect("UpdatePreferences RPC"),
+        IpcResponsePayload::Ack
+    );
+
+    let prefs_event = tokio::time::timeout(Duration::from_secs(3), gui_conn.recv_event())
+        .await
+        .expect("recv_event after UpdatePreferences")
+        .expect("expected HostStateChanged after UpdatePreferences");
+    match prefs_event {
+        HostIpcStreamItem::Event(HostIpcEvent::HostStateChanged(snap)) => {
+            assert_eq!(snap.preferences.display_name, "Updated-IPC-Host");
+        }
+        other => panic!("expected HostStateChanged, got {other:?}"),
+    }
+
+    // Dropping GUI connection returns gui_subscriber_count() to 0.
+    drop(gui_conn);
+    drop(cli_conn);
+    assert!(
+        wait_until(Duration::from_secs(3), || server.gui_subscriber_count() == 0).await,
+        "gui_subscriber_count should return to 0 after dropping connection, still {}",
+        server.gui_subscriber_count()
+    );
+
+    server.shutdown().await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_metadata_and_dead_socket_recovery() {
+    let dir = tempdir().unwrap();
+
+    // Write stale metadata pointing to a dead endpoint.
+    #[cfg(unix)]
+    let stale_endpoint = {
+        let sock_path = sl_host_ipc::resolve_unix_socket_path(dir.path()).expect("unix sock path");
+        // Bind then drop without removing to simulate a crashed daemon leaving a dead socket file.
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind dead uds");
+        drop(listener);
+        assert!(sock_path.exists());
+        IpcEndpoint::Unix(sock_path)
+    };
+    #[cfg(not(unix))]
+    let stale_endpoint = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let dead_addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        IpcEndpoint::Tcp(dead_addr)
+    };
+
+    let stale_meta = IpcMetadata {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        pid: 999_999,
+        started_at_unix_ms: 1_700_000_000_000,
+        endpoint: stale_endpoint,
+        auth_token: "a".repeat(64),
+        device_id: DeviceId::from_bytes([0x42; 32]),
+        binary_version: "0.0.0-stale".into(),
+    };
+    write_ipc_metadata_atomic(&ipc_metadata_path(dir.path()), &stale_meta)
+        .expect("write stale metadata");
+
+    let connect_err = HostIpcConnection::connect(dir.path(), IpcClientKind::Cli, false)
+        .await
+        .err()
+        .expect("connecting to stale metadata must fail cleanly");
+    assert!(
+        matches!(
+            connect_err,
+            HostIpcError::NotRunning | HostIpcError::Io(_) | HostIpcError::Timeout
+        ),
+        "unexpected error for stale metadata: {connect_err:?}"
+    );
+
+    // Starting a new HostIpcServer replaces stale metadata and dead socket cleanly.
+    let (runtime, ev_rx) = start_test_host_runtime(dir.path()).await;
+    let (server, _shutdown_rx) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        None,
+    )
+    .await
+    .expect("HostIpcServer should recover from stale files");
+
+    let (conn, snap, _, _) = HostIpcConnection::connect(dir.path(), IpcClientKind::Cli, false)
+        .await
+        .expect("connect to recovered HostIpcServer");
+    assert_eq!(snap.local_info.device_id, server.metadata().device_id);
+
+    drop(conn);
+    server.shutdown().await;
+    assert!(
+        !ipc_metadata_path(dir.path()).exists(),
+        "hostd-ipc.json should be removed on shutdown"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_config_dir_unix_socket_path_stays_within_sun_len() {
+    let short_dir = PathBuf::from("/tmp/sl-short");
+    let short_sock = choose_unix_socket_path_for_test(&short_dir, 1000);
+    assert_eq!(short_sock, short_dir.join("run").join("hostd.sock"));
+    assert!(short_sock.as_os_str().as_encoded_bytes().len() <= 92);
+
+    let long_segment = "a".repeat(130);
+    let long_dir = PathBuf::from(format!("/tmp/{long_segment}/com.screenlink.desktop"));
+    assert!(long_dir.as_os_str().as_encoded_bytes().len() > 120);
+
+    let fallback_sock = choose_unix_socket_path_for_test(&long_dir, 1000);
+    let fallback_str = fallback_sock.to_string_lossy();
+    assert!(
+        fallback_sock.as_os_str().as_encoded_bytes().len() < 96,
+        "fallback socket path must be < 96 bytes, got {} ({fallback_str})",
+        fallback_sock.as_os_str().as_encoded_bytes().len()
+    );
+    assert!(
+        fallback_str.starts_with("/tmp/sl-1000-"),
+        "expected /tmp/sl-1000-... prefix, got {fallback_str}"
+    );
+    assert!(
+        fallback_str.ends_with("/hostd.sock"),
+        "expected /hostd.sock suffix, got {fallback_str}"
+    );
+
+    let long_dir_other = PathBuf::from(format!("/tmp/{long_segment}b/com.screenlink.desktop"));
+    assert_ne!(
+        fallback_sock,
+        choose_unix_socket_path_for_test(&long_dir_other, 1000),
+        "distinct long config dirs must map to distinct fallback paths"
+    );
+
+    #[cfg(unix)]
+    {
+        let base = tempdir().unwrap();
+        let deep = base
+            .path()
+            .join("x".repeat(45))
+            .join("y".repeat(45))
+            .join("z".repeat(45));
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(deep.as_os_str().as_encoded_bytes().len() > 120);
+
+        let (runtime, ev_rx) = start_test_host_runtime(&deep).await;
+        let (server, _shutdown_rx) = HostIpcServer::start(
+            deep.clone(),
+            Arc::clone(&runtime),
+            ev_rx,
+            None,
+        )
+        .await
+        .expect("start HostIpcServer with >120-byte config dir");
+
+        match &server.metadata().endpoint {
+            IpcEndpoint::Unix(p) => {
+                assert!(p.as_os_str().as_encoded_bytes().len() < 96);
+                assert!(p.to_string_lossy().starts_with("/tmp/sl-"));
+            }
+            other => panic!("expected Unix endpoint on unix, got {other:?}"),
+        }
+
+        let (conn, _, _, _) = HostIpcConnection::connect(&deep, IpcClientKind::Cli, false)
+            .await
+            .expect("connect over fallback unix socket");
+        let resp = conn.request(IpcRequest::GetSnapshot).await.unwrap();
+        assert!(matches!(resp, IpcResponsePayload::Snapshot(_)));
+        drop(conn);
+        server.shutdown().await;
+        runtime.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn slow_subscriber_triggers_resync_without_blocking_other_clients() {
+    let dir = tempdir().unwrap();
+    let (runtime, _rt_ev_rx) = start_test_host_runtime(dir.path()).await;
+    let (ev_tx, ev_rx) = mpsc::channel(1024);
+
+    let (server, _shutdown_rx) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        None,
+    )
+    .await
+    .expect("start HostIpcServer");
+
+    let meta = server.metadata().clone();
+
+    // Client A: raw stream authenticates with subscribe_events=true, then NEVER reads during burst.
+    let mut client_a = connect_raw_endpoint(&meta.endpoint).await;
+    write_ipc_frame(
+        &mut client_a,
+        &IpcClientFrame::Auth {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            auth_token: meta.auth_token.clone(),
+            client_kind: IpcClientKind::DesktopGui,
+            subscribe_events: true,
+        },
+    )
+    .await
+    .expect("client A send auth");
+    let auth_ok: IpcServerFrame = read_ipc_frame(&mut client_a)
+        .await
+        .expect("client A read AuthOk");
+    assert!(matches!(auth_ok, IpcServerFrame::AuthOk { .. }));
+
+    // Client B: healthy actively reading subscriber.
+    let (mut client_b, _, _, _) =
+        HostIpcConnection::connect(dir.path(), IpcClientKind::DesktopGui, true)
+            .await
+            .expect("connect healthy client B");
+
+    const NOISY_BURST: u64 = 100;
+    const CRITICAL_BURST: u64 = 320;
+    const CHUNK_SIZE: u64 = 32;
+
+    // Drain Client B concurrently while burst is emitted.
+    let client_b_reader = tokio::spawn(async move {
+        let mut critical_seen = 0u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while critical_seen < CRITICAL_BURST {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, client_b.recv_event()).await {
+                Ok(Some(HostIpcStreamItem::Event(HostIpcEvent::Core(ev)))) => {
+                    if matches!(*ev, CoreEvent::FileDownloadRejected { .. }) {
+                        critical_seen += 1;
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        (client_b, critical_seen)
+    });
+
+    // Emit noisy TransferProgress(Active) + >300 large critical events in small paced chunks so
+    // an actively-reading Client B drains cleanly without overflowing its 256-slot queue, while
+    // non-reading Client A saturates both its OS socket buffer and its 256-slot server queue.
+    for i in 0..NOISY_BURST {
+        ev_tx
+            .send(CoreEvent::TransferProgress(TransferProgressEvent {
+                session_id: Some("burst".into()),
+                transfer_id: i,
+                batch_id: None,
+                direction: TransferDirection::Download,
+                file_name: format!("file-{i}.bin"),
+                bytes_transferred: i * 1024,
+                total_bytes: 1_000_000,
+                speed_bps: 100_000.0,
+                state: TransferItemState::Active,
+            }))
+            .await
+            .unwrap();
+    }
+    let padding = "x".repeat(16 * 1024);
+    for i in 0..CRITICAL_BURST {
+        ev_tx
+            .send(CoreEvent::FileDownloadRejected {
+                session_id: "burst".into(),
+                request_id: i,
+                reason: padding.clone(),
+            })
+            .await
+            .unwrap();
+        if (i + 1) % CHUNK_SIZE == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Client B must receive all critical events promptly without stalling.
+    let (client_b, critical_seen) = tokio::time::timeout(Duration::from_secs(5), client_b_reader)
+        .await
+        .expect("client B reader task timeout")
+        .expect("client B reader join");
+    assert_eq!(
+        critical_seen, CRITICAL_BURST,
+        "healthy client B must receive all critical events without stalling"
+    );
+
+    // Server RPCs must remain responsive while Client A is still stalled.
+    let rpc_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        client_b.request(IpcRequest::GetSnapshot),
+    )
+    .await
+    .expect("RPC must not hang while slow subscriber is stalled")
+    .expect("GetSnapshot RPC should succeed");
+    assert!(matches!(rpc_resp, IpcResponsePayload::Snapshot(_)));
+
+    // Now drain Client A: it must transition to ResyncRequired or clean disconnect.
+    let mut saw_resync_or_disconnect = false;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < drain_deadline {
+        let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, read_ipc_frame::<_, IpcServerFrame>(&mut client_a)).await {
+            Ok(Ok(IpcServerFrame::ResyncRequired(_))) => {
+                saw_resync_or_disconnect = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) => {
+                saw_resync_or_disconnect = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_resync_or_disconnect,
+        "slow subscriber A must transition to ResyncRequired or clean disconnect"
+    );
+
+    drop(client_a);
+    drop(client_b);
+    server.shutdown().await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_daemon_rpc_triggers_shutdown_watch_and_reconnect_client_recovers() {
+    let dir = tempdir().unwrap();
+
+    // Start Server #1.
+    let (rt1, ev_rx1) = start_test_host_runtime(dir.path()).await;
+    let (server1, mut shutdown_rx1) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&rt1),
+        ev_rx1,
+        None,
+    )
+    .await
+    .expect("start server #1");
+
+    // Start persistent auto-reconnecting HostIpcClient.
+    let (client, mut notifs) = HostIpcClient::start(dir.path().to_path_buf());
+
+    let connected1 = tokio::time::timeout(Duration::from_secs(3), notifs.recv())
+        .await
+        .expect("Connected #1 timeout")
+        .expect("Connected #1 notification");
+    assert!(
+        matches!(connected1, HostClientNotification::Connected { .. }),
+        "expected Connected #1, got {connected1:?}"
+    );
+    assert!(client.is_connected());
+    assert_eq!(client.daemon_pid(), Some(std::process::id()));
+    assert!(client.cached_snapshot().is_some());
+
+    // Send ShutdownDaemon RPC -> triggers server #1 shutdown watch.
+    let ack = client
+        .request(IpcRequest::ShutdownDaemon)
+        .await
+        .expect("ShutdownDaemon RPC should return Ack");
+    assert_eq!(ack, IpcResponsePayload::Ack);
+
+    if !*shutdown_rx1.borrow() {
+        tokio::time::timeout(Duration::from_secs(2), shutdown_rx1.changed())
+            .await
+            .expect("shutdown watch did not trigger")
+            .expect("shutdown watch sender dropped prematurely");
+    }
+    assert!(*shutdown_rx1.borrow(), "shutdown watch must be true");
+
+    // Shut down server #1 -> client emits Disconnected.
+    server1.shutdown().await;
+    rt1.shutdown().await;
+
+    let disc = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match notifs.recv().await {
+                Some(HostClientNotification::Disconnected) => break true,
+                Some(_) => continue,
+                None => break false,
+            }
+        }
+    })
+    .await
+    .expect("Disconnected notification timeout");
+    assert!(disc, "client must emit Disconnected when server #1 shuts down");
+    assert!(!client.is_connected());
+    assert!(client.daemon_pid().is_none());
+
+    // Start server #2 on same config_dir -> client recovers and emits Connected.
+    let (rt2, ev_rx2) = start_test_host_runtime(dir.path()).await;
+    let (server2, _shutdown_rx2) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&rt2),
+        ev_rx2,
+        None,
+    )
+    .await
+    .expect("start server #2");
+
+    client.trigger_reconnect();
+
+    let connected2 = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match notifs.recv().await {
+                Some(HostClientNotification::Connected { snapshot, .. }) => break Some(snapshot),
+                Some(_) => continue,
+                None => break None,
+            }
+        }
+    })
+    .await
+    .expect("Connected #2 timeout")
+    .expect("expected Connected #2 notification");
+    assert_eq!(connected2.local_info.device_id, server2.metadata().device_id);
+    assert!(client.is_connected());
+
+    let snap_resp = client
+        .request(IpcRequest::GetSnapshot)
+        .await
+        .expect("GetSnapshot after reconnect");
+    assert!(matches!(snap_resp, IpcResponsePayload::Snapshot(_)));
+
+    client.shutdown().await;
+    server2.shutdown().await;
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn approval_wakeup_hook_and_hostd_lock_exclusion() {
+    let dir = tempdir().unwrap();
+
+    // 1. acquire_hostd_lock prevents concurrent second daemon on same config_dir.
+    let lock1 = acquire_hostd_lock(dir.path()).expect("first lock acquisition");
+    let err = acquire_hostd_lock(dir.path()).expect_err("second lock must fail");
+    assert!(
+        matches!(err, HostIpcError::AlreadyRunning),
+        "expected AlreadyRunning, got {err:?}"
+    );
+    drop(lock1);
+    let lock2 = acquire_hostd_lock(dir.path()).expect("re-acquire lock after release");
+    drop(lock2);
+
+    // 2. approval_wakeup fires ONLY when gui_subscriber_count() == 0.
+    let (runtime, _rt_ev_rx) = start_test_host_runtime(dir.path()).await;
+    let (ev_tx, ev_rx) = mpsc::channel(64);
+    let woken_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let wake_notify = Arc::new(Notify::new());
+
+    let hook = {
+        let woken_ids = Arc::clone(&woken_ids);
+        let wake_notify = Arc::clone(&wake_notify);
+        Arc::new(move |req: &HostApprovalRequest| {
+            woken_ids.lock().unwrap().push(req.request_id);
+            wake_notify.notify_one();
+        })
+    };
+
+    let (server, _shutdown_rx) = HostIpcServer::start(
+        dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        Some(hook),
+    )
+    .await
+    .expect("start HostIpcServer with approval_wakeup");
+
+    let make_req = |id: u64| HostApprovalRequest {
+        request_id: id,
+        device_id: DeviceId::from_bytes([id as u8; 32]),
+        short_code: format!("CODE-{id}"),
+        display_name: format!("Peer-{id}"),
+        os_kind: OsKind::MacOS,
+        remote_ip: "127.0.0.1".into(),
+        expires_in_secs: 60,
+        is_trusted_peer: false,
+        has_active_session: false,
+    };
+
+    // Case A: 0 subscribers -> wakeup hook MUST fire.
+    ev_tx
+        .send(CoreEvent::HostApprovalRequested(make_req(101)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wake_notify.notified())
+        .await
+        .expect("wakeup hook should fire when gui_subscriber_count == 0");
+    assert_eq!(*woken_ids.lock().unwrap(), vec![101]);
+
+    // Case B: CLI subscriber only -> gui_subscriber_count is still 0 -> wakeup hook MUST still fire.
+    let (mut cli_conn, _, _, _) =
+        HostIpcConnection::connect(dir.path(), IpcClientKind::Cli, true)
+            .await
+            .expect("connect CLI subscriber");
+    assert_eq!(server.gui_subscriber_count(), 0);
+    ev_tx
+        .send(CoreEvent::HostApprovalRequested(make_req(102)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wake_notify.notified())
+        .await
+        .expect("wakeup hook should still fire with only CLI subscriber");
+    let cli_ev = tokio::time::timeout(Duration::from_secs(2), cli_conn.recv_event())
+        .await
+        .expect("CLI recv_event timeout")
+        .expect("CLI should still receive event");
+    assert!(matches!(
+        cli_ev,
+        HostIpcStreamItem::Event(HostIpcEvent::Core(ref ev))
+            if matches!(**ev, CoreEvent::HostApprovalRequested(ref r) if r.request_id == 102)
+    ));
+    assert_eq!(*woken_ids.lock().unwrap(), vec![101, 102]);
+
+    // Case C: DesktopGui subscriber connected -> gui_subscriber_count == 1 -> wakeup hook MUST NOT fire.
+    let (mut gui_conn, _, _, _) =
+        HostIpcConnection::connect(dir.path(), IpcClientKind::DesktopGui, true)
+            .await
+            .expect("connect GUI subscriber");
+    assert_eq!(server.gui_subscriber_count(), 1);
+    ev_tx
+        .send(CoreEvent::HostApprovalRequested(make_req(103)))
+        .await
+        .unwrap();
+
+    let gui_ev = tokio::time::timeout(Duration::from_secs(2), gui_conn.recv_event())
+        .await
+        .expect("GUI recv_event timeout")
+        .expect("GUI should receive HostApprovalRequested");
+    assert!(matches!(
+        gui_ev,
+        HostIpcStreamItem::Event(HostIpcEvent::Core(ref ev))
+            if matches!(**ev, CoreEvent::HostApprovalRequested(ref r) if r.request_id == 103)
+    ));
+    // Give any stray hook invocation a brief window, then confirm it did NOT fire.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        *woken_ids.lock().unwrap(),
+        vec![101, 102],
+        "approval_wakeup must NOT fire when gui_subscriber_count > 0"
+    );
+
+    // Case D: Drop GUI subscriber -> gui_subscriber_count returns to 0 -> hook fires again.
+    drop(gui_conn);
+    assert!(
+        wait_until(Duration::from_secs(2), || server.gui_subscriber_count() == 0).await,
+        "gui_subscriber_count should return to 0"
+    );
+    ev_tx
+        .send(CoreEvent::HostApprovalRequested(make_req(104)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wake_notify.notified())
+        .await
+        .expect("wakeup hook should fire again after GUI disconnects");
+    assert_eq!(*woken_ids.lock().unwrap(), vec![101, 102, 104]);
+
+    drop(cli_conn);
+    server.shutdown().await;
+    runtime.shutdown().await;
+}

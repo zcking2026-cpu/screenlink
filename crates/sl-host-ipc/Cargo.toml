@@ -1,0 +1,30 @@
+[package]
+name = "sl-host-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sl-core = { path = "../sl-core" }
+sl-protocol = { path = "../sl-protocol" }
+
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+sl-capture = { path = "../sl-capture" }
+sl-clipboard = { path = "../sl-clipboard" }
+sl-input = { path = "../sl-input" }
+tempfile.workspace = true
