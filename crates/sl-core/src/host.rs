@@ -295,6 +295,20 @@ impl HostService {
         reply_rx.await.unwrap_or(None)
     }
 
+    #[doc(hidden)]
+    pub async fn debug_active_session_quality(&self) -> Option<QualityMode> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .admission_tx
+            .send(AdmissionCmd::GetActiveSessionQuality { reply_tx })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.await.unwrap_or(None)
+    }
+
     pub async fn snapshot_state(
         &self,
     ) -> (
@@ -839,6 +853,9 @@ enum AdmissionCmd {
     GetActiveSession {
         reply_tx: oneshot::Sender<Option<ActiveIncomingSessionInfo>>,
     },
+    GetActiveSessionQuality {
+        reply_tx: oneshot::Sender<Option<QualityMode>>,
+    },
     GetSnapshotState {
         reply_tx: oneshot::Sender<(
             Option<ActiveIncomingSessionInfo>,
@@ -1026,6 +1043,13 @@ impl AdmissionActor {
             }
             AdmissionCmd::GetActiveSession { reply_tx } => {
                 let _ = reply_tx.send(self.active_session_snapshot());
+            }
+            AdmissionCmd::GetActiveSessionQuality { reply_tx } => {
+                let quality = self
+                    .active_session
+                    .as_ref()
+                    .map(RunningHostSession::applied_quality_mode);
+                let _ = reply_tx.send(quality);
             }
             AdmissionCmd::GetSnapshotState { reply_tx } => {
                 let _ = reply_tx.send((
@@ -2866,6 +2890,7 @@ impl PreparedHostSession {
 
     fn start_media_tasks(self) -> RunningHostSession {
         let cursor_paused = Arc::new(AtomicBool::new(false));
+        let applied_quality_mode = Arc::new(Mutex::new(self.initial_quality));
         let cursor_task = tokio::spawn(run_cursor_loop(
             self.cursor_capturer,
             self.ctrl_sender.clone(),
@@ -2881,6 +2906,7 @@ impl PreparedHostSession {
             self.initial_display_id,
             self.initial_target_fps,
             self.initial_quality,
+            Arc::clone(&applied_quality_mode),
             self.initial_resolution,
             self.controller_max_texture_size,
             self.supported_hw_codecs,
@@ -2905,6 +2931,7 @@ impl PreparedHostSession {
             phase_tx: self.phase_tx,
             session_cancel: self.session_cancel,
             media_cmd_tx: self.media_cmd_tx,
+            applied_quality_mode,
             host_clipboard_enabled: self.host_clipboard_enabled,
             input_state: self.input_state,
             clipboard_state: self.clipboard_state,
@@ -2982,6 +3009,7 @@ struct RunningHostSession {
     phase_tx: watch::Sender<ConnPhase>,
     session_cancel: CancellationToken,
     media_cmd_tx: mpsc::UnboundedSender<MediaCmd>,
+    applied_quality_mode: Arc<Mutex<QualityMode>>,
     host_clipboard_enabled: Arc<AtomicBool>,
     input_state: Arc<Mutex<HostInputState>>,
     clipboard_state: Arc<Mutex<ClipboardAttachment>>,
@@ -3002,6 +3030,13 @@ impl RunningHostSession {
             remote_ip: self.remote_ip.clone(),
             trusted: self.trusted,
         }
+    }
+
+    fn applied_quality_mode(&self) -> QualityMode {
+        *self
+            .applied_quality_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
     fn apply_live_settings(
         &self,
@@ -3824,6 +3859,7 @@ struct UnifiedMediaController {
     resolution_preset: ResolutionPreset,
     target_fps: TargetFps,
     quality_mode: QualityMode,
+    applied_quality_mode: Arc<Mutex<QualityMode>>,
     controller_max_texture_size: u32,
     negotiated: Option<NegotiatedPipeline>,
     media_generation: u32,
@@ -3837,6 +3873,14 @@ struct UnifiedMediaController {
 }
 
 impl UnifiedMediaController {
+    fn set_quality_mode(&mut self, mode: QualityMode) {
+        self.quality_mode = mode;
+        *self
+            .applied_quality_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
     fn active_display(&self) -> Option<&DisplayInfo> {
         self.displays
             .iter()
@@ -4445,7 +4489,7 @@ impl UnifiedMediaController {
                 }
             }
             MediaCmd::SetQualityMode(mode) => {
-                self.quality_mode = mode;
+                self.set_quality_mode(mode);
                 if let MediaBackend::Tile(tile) = &mut self.backend {
                     if let Some(enc) = tile.encoder.as_mut() {
                         enc.set_mode(mode);
@@ -4480,7 +4524,7 @@ impl UnifiedMediaController {
                     return true;
                 }
                 self.target_fps = next_fps;
-                self.quality_mode = next_quality;
+                self.set_quality_mode(next_quality);
                 self.resolution_preset = next_res;
                 let settings = self.current_capture_settings();
                 let should_rollover_tile = if let MediaBackend::Tile(tile) = &mut self.backend {
@@ -4604,6 +4648,7 @@ impl UnifiedMediaController {
                 let old = self.quality_mode;
                 self.quality_mode = mode;
                 if self.try_update_hw_in_place() {
+                    self.set_quality_mode(mode);
                     None
                 } else {
                     self.quality_mode = old;
@@ -4673,6 +4718,7 @@ impl UnifiedMediaController {
                     self.quality_mode = next_quality;
                     self.resolution_preset = next_res;
                     if self.try_update_hw_in_place() {
+                        self.set_quality_mode(next_quality);
                         None
                     } else {
                         self.target_fps = old_fps;
@@ -4809,6 +4855,7 @@ async fn run_unified_media_controller(
     initial_display_id: u32,
     initial_target_fps: TargetFps,
     initial_quality: QualityMode,
+    applied_quality_mode: Arc<Mutex<QualityMode>>,
     initial_resolution: ResolutionPreset,
     controller_max_texture_size: u32,
     supported_hw_codecs: Vec<VideoCodecKind>,
@@ -4820,6 +4867,9 @@ async fn run_unified_media_controller(
     mut media_cmd_rx: mpsc::UnboundedReceiver<MediaCmd>,
     cancel: CancellationToken,
 ) -> Box<dyn ScreenCapturer> {
+    *applied_quality_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = initial_quality;
     let mut ctrl = UnifiedMediaController {
         conn,
         ctrl_sender,
@@ -4835,6 +4885,7 @@ async fn run_unified_media_controller(
         resolution_preset: initial_resolution,
         target_fps: initial_target_fps,
         quality_mode: initial_quality,
+        applied_quality_mode,
         controller_max_texture_size,
         negotiated: None,
         media_generation: 1,
@@ -5090,6 +5141,10 @@ async fn run_unified_media_controller(
                                                 || !can_upgrade_on_non_crisp =>
                                         {
                                             ctrl.quality_mode = mode;
+                                            *ctrl
+                                                .applied_quality_mode
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = mode;
                                             if let Some(enc) = tile.encoder.as_mut() {
                                                 enc.set_mode(mode);
                                             }

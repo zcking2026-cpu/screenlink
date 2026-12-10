@@ -488,7 +488,13 @@ impl CoreRuntime {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.prefs.clone(), st.accepting_connections)
         };
-        let allowed_roots = build_allowed_roots(&prefs)?;
+        let roots_changed = prefs.allowed_roots != prev_prefs.allowed_roots
+            || prefs.receive_dir != prev_prefs.receive_dir;
+        let allowed_roots_opt = if roots_changed {
+            Some(build_allowed_roots(&prefs)?)
+        } else {
+            None
+        };
         let prefs_path = self.config_dir.join("preferences.json");
         prefs.save(&prefs_path)?;
 
@@ -505,9 +511,6 @@ impl CoreRuntime {
             .then_some(prefs.default_resolution);
         let clipboard_opt = (prefs.clipboard_enabled != prev_prefs.clipboard_enabled)
             .then_some(prefs.clipboard_enabled);
-        let roots_changed = prefs.allowed_roots != prev_prefs.allowed_roots
-            || prefs.receive_dir != prev_prefs.receive_dir;
-        let allowed_roots_opt = roots_changed.then_some(allowed_roots);
         let has_live_host_delta = display_name_opt.is_some()
             || target_fps_opt.is_some()
             || quality_opt.is_some()

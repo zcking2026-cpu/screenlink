@@ -1089,12 +1089,16 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   const hwFallbackDisabledRef = useRef<boolean>(false);
   const disposedRef = useRef<boolean>(false);
   const prefsEventSeqRef = useRef<number>(0);
-  const scaleModeSeqRef = useRef<number>(0);
-  const hudPinnedSeqRef = useRef<number>(0);
   const confirmedScaleModeRef = useRef<ScaleMode>("fit");
+  const scaleActionSeqRef = useRef<number>(0);
+  const confirmedScaleActionSeqRef = useRef<number>(0);
+  const pendingScaleActionSeqRef = useRef<number | null>(null);
+  const pendingScaleIntentRef = useRef<ScaleMode | null>(null);
   const confirmedHudPinnedRef = useRef<boolean>(false);
-  const confirmedScaleModeSeqRef = useRef<number>(0);
-  const confirmedHudPinnedSeqRef = useRef<number>(0);
+  const hudPinnedActionSeqRef = useRef<number>(0);
+  const confirmedHudPinnedActionSeqRef = useRef<number>(0);
+  const pendingHudPinnedActionSeqRef = useRef<number | null>(null);
+  const pendingHudPinnedIntentRef = useRef<boolean | null>(null);
 
   sessionStateRef.current = sessionState;
   capabilitiesRef.current = capabilities;
@@ -1930,17 +1934,13 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           setMapCmdToCtrlPref(nextPrefs.map_cmd_to_ctrl);
           setDefaultReceiveDir(nextPrefs.receive_dir);
           const nextScale = normalizeScaleMode(nextPrefs.default_scale_mode);
-          if (nextScale !== confirmedScaleModeRef.current) {
-            scaleModeSeqRef.current += 1;
-            confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
-            confirmedScaleModeRef.current = nextScale;
+          confirmedScaleModeRef.current = nextScale;
+          if (pendingScaleActionSeqRef.current === null) {
             setScaleMode(nextScale);
           }
           const nextPinned = Boolean(nextPrefs.hud_pinned);
-          if (nextPinned !== confirmedHudPinnedRef.current) {
-            hudPinnedSeqRef.current += 1;
-            confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
-            confirmedHudPinnedRef.current = nextPinned;
+          confirmedHudPinnedRef.current = nextPinned;
+          if (pendingHudPinnedActionSeqRef.current === null) {
             setHudPinned(nextPinned);
           }
         }),
@@ -1954,8 +1954,8 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       unlistenPrefs = prefsUnlisten;
 
       const fetchPrefsSeq = prefsEventSeqRef.current;
-      const startScaleSeq = scaleModeSeqRef.current;
-      const startPinSeq = hudPinnedSeqRef.current;
+      const startScaleSeq = scaleActionSeqRef.current;
+      const startPinSeq = hudPinnedActionSeqRef.current;
 
       const localTask = tauriApi
         .getLocalInfo()
@@ -1971,15 +1971,15 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           if (!active || prefsEventSeqRef.current !== fetchPrefsSeq) return;
           setMapCmdToCtrlPref(p.map_cmd_to_ctrl);
           setDefaultReceiveDir(p.receive_dir);
-          if (scaleModeSeqRef.current === startScaleSeq) {
+          if (scaleActionSeqRef.current === startScaleSeq) {
             const nextScale = normalizeScaleMode(p.default_scale_mode);
-            confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
+            confirmedScaleActionSeqRef.current = scaleActionSeqRef.current;
             confirmedScaleModeRef.current = nextScale;
             setScaleMode(nextScale);
           }
-          if (hudPinnedSeqRef.current === startPinSeq) {
+          if (hudPinnedActionSeqRef.current === startPinSeq) {
             const nextPinned = Boolean(p.hud_pinned);
-            confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
+            confirmedHudPinnedActionSeqRef.current = hudPinnedActionSeqRef.current;
             confirmedHudPinnedRef.current = nextPinned;
             setHudPinned(nextPinned);
           }
@@ -2381,26 +2381,37 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           visible={hudVisible}
           pinned={hudPinned}
           onTogglePin={() => {
-            const next = !hudPinned;
-            const actionSeq = ++hudPinnedSeqRef.current;
+            const current = pendingHudPinnedIntentRef.current ?? confirmedHudPinnedRef.current;
+            const next = !current;
+            const actionSeq = ++hudPinnedActionSeqRef.current;
+            const startEventSeq = prefsEventSeqRef.current;
+            pendingHudPinnedActionSeqRef.current = actionSeq;
+            pendingHudPinnedIntentRef.current = next;
             setHudPinned(next);
             void tauriApi
               .patchViewerPreferences({ hudPinned: next })
               .then((saved) => {
                 if (disposedRef.current) return;
                 const confirmed = Boolean(saved.hud_pinned);
-                if (actionSeq > confirmedHudPinnedSeqRef.current) {
-                  confirmedHudPinnedSeqRef.current = actionSeq;
+                if (
+                  prefsEventSeqRef.current === startEventSeq &&
+                  actionSeq > confirmedHudPinnedActionSeqRef.current
+                ) {
+                  confirmedHudPinnedActionSeqRef.current = actionSeq;
                   confirmedHudPinnedRef.current = confirmed;
                 }
-                if (hudPinnedSeqRef.current === actionSeq) {
-                  setHudPinned(confirmed);
+                if (pendingHudPinnedActionSeqRef.current === actionSeq) {
+                  pendingHudPinnedActionSeqRef.current = null;
+                  pendingHudPinnedIntentRef.current = null;
+                  setHudPinned(confirmedHudPinnedRef.current);
                 }
               })
               .catch((err) => {
                 if (disposedRef.current) return;
                 showToast(`保存视图偏好失败：${String(err)}`);
-                if (hudPinnedSeqRef.current === actionSeq) {
+                if (pendingHudPinnedActionSeqRef.current === actionSeq) {
+                  pendingHudPinnedActionSeqRef.current = null;
+                  pendingHudPinnedIntentRef.current = null;
                   setHudPinned(confirmedHudPinnedRef.current);
                 }
               });
@@ -2413,26 +2424,37 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           onSwitchDisplay={(id) => void handleSwitchDisplay(id)}
           scaleMode={scaleMode}
           onToggleScaleMode={() => {
-            const next: ScaleMode = scaleMode === "fit" ? "actual" : "fit";
-            const actionSeq = ++scaleModeSeqRef.current;
+            const current = pendingScaleIntentRef.current ?? confirmedScaleModeRef.current;
+            const next: ScaleMode = current === "fit" ? "actual" : "fit";
+            const actionSeq = ++scaleActionSeqRef.current;
+            const startEventSeq = prefsEventSeqRef.current;
+            pendingScaleActionSeqRef.current = actionSeq;
+            pendingScaleIntentRef.current = next;
             setScaleMode(next);
             void tauriApi
               .patchViewerPreferences({ defaultScaleMode: next })
               .then((saved) => {
                 if (disposedRef.current) return;
                 const confirmed = normalizeScaleMode(saved.default_scale_mode);
-                if (actionSeq > confirmedScaleModeSeqRef.current) {
-                  confirmedScaleModeSeqRef.current = actionSeq;
+                if (
+                  prefsEventSeqRef.current === startEventSeq &&
+                  actionSeq > confirmedScaleActionSeqRef.current
+                ) {
+                  confirmedScaleActionSeqRef.current = actionSeq;
                   confirmedScaleModeRef.current = confirmed;
                 }
-                if (scaleModeSeqRef.current === actionSeq) {
-                  setScaleMode(confirmed);
+                if (pendingScaleActionSeqRef.current === actionSeq) {
+                  pendingScaleActionSeqRef.current = null;
+                  pendingScaleIntentRef.current = null;
+                  setScaleMode(confirmedScaleModeRef.current);
                 }
               })
               .catch((err) => {
                 if (disposedRef.current) return;
                 showToast(`保存视图偏好失败：${String(err)}`);
-                if (scaleModeSeqRef.current === actionSeq) {
+                if (pendingScaleActionSeqRef.current === actionSeq) {
+                  pendingScaleActionSeqRef.current = null;
+                  pendingScaleIntentRef.current = null;
                   setScaleMode(confirmedScaleModeRef.current);
                 }
               });

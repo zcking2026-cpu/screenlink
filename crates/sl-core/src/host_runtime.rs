@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use sl_capture::{check_platform_permissions, open_os_permission_settings};
 use sl_identity::{DeviceIdentity, TrustedPeerStore};
 use sl_protocol::{
-    DeviceId, DiscoveryBeacon, OsKind, PermissionReport, SessionCloseReason, PROTOCOL_VERSION,
+    DeviceId, DiscoveryBeacon, OsKind, PermissionReport, QualityMode, SessionCloseReason,
+    PROTOCOL_VERSION,
 };
 use sl_transport::LanDiscoveryService;
 use tokio::sync::mpsc;
@@ -379,6 +380,16 @@ impl HostDaemonRuntime {
         Ok(())
     }
 
+    #[doc(hidden)]
+    pub async fn debug_active_session_quality(&self) -> Option<QualityMode> {
+        let host_guard = self.host.lock().await;
+        if let Some(host) = host_guard.as_ref() {
+            host.debug_active_session_quality().await
+        } else {
+            None
+        }
+    }
+
     pub async fn set_accepting_connections(&self, accepting: bool) -> Result<(), CoreError> {
         let host_guard = self.host.lock().await;
         let Some(host) = host_guard.as_ref() else {
@@ -432,7 +443,13 @@ impl HostDaemonRuntime {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.prefs.clone(), st.accepting_connections)
         };
-        let allowed_roots = build_allowed_roots(&prefs)?;
+        let roots_changed = prefs.allowed_roots != prev_prefs.allowed_roots
+            || prefs.receive_dir != prev_prefs.receive_dir;
+        let allowed_roots_opt = if roots_changed {
+            Some(build_allowed_roots(&prefs)?)
+        } else {
+            None
+        };
         let prefs_path = self.config_dir.join("preferences.json");
         prefs.save(&prefs_path)?;
 
@@ -449,9 +466,6 @@ impl HostDaemonRuntime {
             .then_some(prefs.default_resolution);
         let clipboard_opt = (prefs.clipboard_enabled != prev_prefs.clipboard_enabled)
             .then_some(prefs.clipboard_enabled);
-        let roots_changed = prefs.allowed_roots != prev_prefs.allowed_roots
-            || prefs.receive_dir != prev_prefs.receive_dir;
-        let allowed_roots_opt = roots_changed.then_some(allowed_roots);
         let has_live_host_delta = display_name_opt.is_some()
             || target_fps_opt.is_some()
             || quality_opt.is_some()
@@ -667,5 +681,134 @@ impl Drop for HostDaemonRuntime {
         {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sl_capture::{MockCapturer, MockCursorCapturer};
+    use sl_clipboard::MockClipboard;
+    use sl_input::MockInjector;
+    use sl_protocol::DisplayInfo;
+    use tempfile::tempdir;
+
+    fn test_hooks() -> HostRuntimeHooks {
+        HostRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(|| PermissionReport {
+                screen_recording_granted: true,
+                accessibility_granted: true,
+                wayland_host_blocked: false,
+                guidance: None,
+            }),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(vec![DisplayInfo {
+                        id: 0,
+                        name: "Primary".to_string(),
+                        width_px: 256,
+                        height_px: 192,
+                        logical_width: 256,
+                        logical_height: 192,
+                        scale_factor: 1.0,
+                        x: 0,
+                        y: 0,
+                        is_primary: true,
+                        refresh_hz: Some(60),
+                    }])),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_write_actor_error_rolls_back_preferences_on_disk_and_in_memory() {
+        let dir = tempdir().expect("tempdir");
+        let prefs_path = dir.path().join("preferences.json");
+
+        let mut initial_prefs = AppPreferences::for_test(dir.path());
+        initial_prefs.display_name = "Rollback-Host".to_string();
+        initial_prefs.accepting_connections = false;
+        initial_prefs
+            .save(&prefs_path)
+            .expect("save initial preferences");
+
+        let (host_daemon, _ev_rx) = HostDaemonRuntime::start_with_hooks(
+            dir.path().to_path_buf(),
+            initial_prefs.clone(),
+            test_hooks(),
+        )
+        .await
+        .expect("start host daemon");
+        assert!(!host_daemon.get_preferences().accepting_connections);
+        assert!(!host_daemon.local_device_info().accepting_connections);
+
+        // Shut down the inner HostService actor WITHOUT clearing `self.host` so subsequent
+        // live actor calls deterministically fail AFTER `preferences.json` has been written.
+        {
+            let guard = host_daemon.host.lock().await;
+            guard
+                .as_ref()
+                .expect("active HostService")
+                .shutdown()
+                .await;
+        }
+
+        // 1) `set_accepting_connections(true)` writes to disk, hits the stopped actor, and
+        // must roll back `preferences.json` while keeping in-memory state unchanged.
+        let err = host_daemon.set_accepting_connections(true).await;
+        assert!(
+            matches!(err, Err(CoreError::HostUnavailable(_))),
+            "expected HostUnavailable from stopped actor, got {err:?}"
+        );
+        assert!(!host_daemon.get_preferences().accepting_connections);
+        assert!(!host_daemon.local_device_info().accepting_connections);
+        assert!(!host_daemon.discovery_beacon_snapshot().accepting_connections);
+        let disk_after_set =
+            AppPreferences::load_or_default(&prefs_path).expect("reload prefs after set_accepting");
+        assert!(!disk_after_set.accepting_connections);
+        assert_eq!(disk_after_set.display_name, "Rollback-Host");
+
+        // 2) `update_preferences(...)` flipping `accepting_connections` and `display_name`
+        // hits the stopped actor after writing and must restore both fields on disk.
+        let mut flipped = host_daemon.get_preferences();
+        flipped.accepting_connections = true;
+        flipped.display_name = "Should-Rollback-Both".to_string();
+        let err = host_daemon.update_preferences(flipped).await;
+        assert!(
+            matches!(err, Err(CoreError::HostUnavailable(_))),
+            "expected HostUnavailable from stopped actor, got {err:?}"
+        );
+        assert!(!host_daemon.get_preferences().accepting_connections);
+        assert_eq!(host_daemon.get_preferences().display_name, "Rollback-Host");
+        let disk_after_update =
+            AppPreferences::load_or_default(&prefs_path).expect("reload prefs after update");
+        assert!(!disk_after_update.accepting_connections);
+        assert_eq!(disk_after_update.display_name, "Rollback-Host");
+
+        // 3) `update_preferences(...)` with live host delta only (`display_name` changed,
+        // `accepting_connections` unchanged) exercises the `update_live_settings` rollback branch.
+        let mut renamed = host_daemon.get_preferences();
+        renamed.display_name = "Should-Rollback-Name".to_string();
+        let err = host_daemon.update_preferences(renamed).await;
+        assert!(
+            matches!(err, Err(CoreError::HostUnavailable(_))),
+            "expected HostUnavailable from stopped actor, got {err:?}"
+        );
+        assert_eq!(host_daemon.get_preferences().display_name, "Rollback-Host");
+        let disk_after_rename =
+            AppPreferences::load_or_default(&prefs_path).expect("reload prefs after rename");
+        assert!(!disk_after_rename.accepting_connections);
+        assert_eq!(disk_after_rename.display_name, "Rollback-Host");
+
+        host_daemon.shutdown().await;
     }
 }

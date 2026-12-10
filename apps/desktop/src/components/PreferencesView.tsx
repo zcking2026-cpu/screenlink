@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AppPreferences,
   type HostServiceStatusDto,
@@ -70,23 +70,45 @@ export function PreferencesView({
   const dirtyQuicPortRef = useRef(false);
   const displayNameEditSeqRef = useRef(0);
   const quicPortEditSeqRef = useRef(0);
+  const pendingPatchRef = useRef<PreferencesPatch | null>(null);
+  const pendingNameEditSeqRef = useRef(0);
+  const pendingPortEditSeqRef = useRef(0);
+
+  const composeDraft = useCallback(
+    (
+      base: AppPreferences,
+      prev: AppPreferences | null,
+      overlay: PreferencesPatch | null
+    ): AppPreferences => {
+      const merged: AppPreferences = overlay ? { ...base, ...overlay } : { ...base };
+      const preserveName =
+        dirtyDisplayNameRef.current &&
+        prev !== null &&
+        (overlay?.display_name === undefined ||
+          displayNameEditSeqRef.current !== pendingNameEditSeqRef.current);
+      const preservePort =
+        dirtyQuicPortRef.current &&
+        prev !== null &&
+        (overlay?.quic_port === undefined ||
+          quicPortEditSeqRef.current !== pendingPortEditSeqRef.current);
+      return {
+        ...merged,
+        display_name: preserveName ? prev.display_name : merged.display_name,
+        quic_port: preservePort ? prev.quic_port : merged.quic_port,
+      };
+    },
+    []
+  );
 
   useEffect(() => {
     if (!prefs) return;
     incomingPrefsSeqRef.current += 1;
     latestPrefsRef.current = prefs;
-    setDraft((prev) => {
-      if (!prev) return prefs;
-      return {
-        ...prefs,
-        display_name: dirtyDisplayNameRef.current ? prev.display_name : prefs.display_name,
-        quic_port: dirtyQuicPortRef.current ? prev.quic_port : prefs.quic_port,
-      };
-    });
-    if (!dirtyQuicPortRef.current) {
+    setDraft((prev) => composeDraft(prefs, prev, pendingPatchRef.current));
+    if (!dirtyQuicPortRef.current && pendingPatchRef.current?.quic_port === undefined) {
       setQuicPortText(String(prefs.quic_port));
     }
-  }, [prefs, prefsVersion]);
+  }, [prefs, prefsVersion, composeDraft]);
 
   if (!draft) {
     return (
@@ -107,21 +129,10 @@ export function PreferencesView({
     const startPortEditSeq = quicPortEditSeqRef.current;
     const base = latestPrefsRef.current ?? draft;
     const optimisticMerged: AppPreferences = { ...base, ...patch };
-    const optimisticDraft: AppPreferences = {
-      ...optimisticMerged,
-      display_name:
-        patch.display_name !== undefined
-          ? optimisticMerged.display_name
-          : dirtyDisplayNameRef.current
-            ? draft.display_name
-            : optimisticMerged.display_name,
-      quic_port:
-        patch.quic_port !== undefined
-          ? optimisticMerged.quic_port
-          : dirtyQuicPortRef.current
-            ? draft.quic_port
-            : optimisticMerged.quic_port,
-    };
+    pendingPatchRef.current = patch;
+    pendingNameEditSeqRef.current = startNameEditSeq;
+    pendingPortEditSeqRef.current = startPortEditSeq;
+    const optimisticDraft = composeDraft(base, draft, patch);
     setDraft(optimisticDraft);
     if (patch.quic_port !== undefined || !dirtyQuicPortRef.current) {
       setQuicPortText(String(optimisticDraft.quic_port));
@@ -136,6 +147,7 @@ export function PreferencesView({
         await onUpdatePreferences(optimisticMerged);
         saved = optimisticMerged;
       }
+      pendingPatchRef.current = null;
       if (options?.clearIdentityDirty) {
         if (
           patch.display_name !== undefined &&
@@ -154,21 +166,14 @@ export function PreferencesView({
       } else {
         authoritative = latestPrefsRef.current ?? saved;
       }
-      setDraft((prev) => {
-        const keepName = dirtyDisplayNameRef.current;
-        const keepPort = dirtyQuicPortRef.current;
-        return {
-          ...authoritative,
-          display_name: keepName && prev ? prev.display_name : authoritative.display_name,
-          quic_port: keepPort && prev ? prev.quic_port : authoritative.quic_port,
-        };
-      });
+      setDraft((prev) => composeDraft(authoritative, prev, null));
       if (!dirtyQuicPortRef.current) {
         setQuicPortText(String(authoritative.quic_port));
       }
       setSavedToast(true);
       window.setTimeout(() => setSavedToast(false), 1400);
     } catch (err) {
+      pendingPatchRef.current = null;
       // Roll back draft & theme to the latest authoritative preferences on persistence failure
       const rollback = latestPrefsRef.current ?? base;
       if (patch.display_name !== undefined && displayNameEditSeqRef.current === startNameEditSeq) {
@@ -177,15 +182,7 @@ export function PreferencesView({
       if (patch.quic_port !== undefined && quicPortEditSeqRef.current === startPortEditSeq) {
         dirtyQuicPortRef.current = false;
       }
-      setDraft((prev) => {
-        const keepName = dirtyDisplayNameRef.current;
-        const keepPort = dirtyQuicPortRef.current;
-        return {
-          ...rollback,
-          display_name: keepName && prev ? prev.display_name : rollback.display_name,
-          quic_port: keepPort && prev ? prev.quic_port : rollback.quic_port,
-        };
-      });
+      setDraft((prev) => composeDraft(rollback, prev, null));
       if (!dirtyQuicPortRef.current) {
         setQuicPortText(String(rollback.quic_port));
       }
@@ -197,6 +194,7 @@ export function PreferencesView({
       }
       setError(String(err));
     } finally {
+      pendingPatchRef.current = null;
       savingRef.current = false;
       setSaving(false);
     }

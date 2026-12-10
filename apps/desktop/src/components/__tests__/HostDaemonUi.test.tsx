@@ -2292,22 +2292,27 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
     expect(container.querySelector('button[title="固定顶部工具栏"]')).toBeNull();
 
-    // Resolving both pending patches confirms the new values cleanly.
+    // Resolving both pending patches (with Tauri's synchronous PREFERENCES_CHANGED_TOPIC
+    // broadcast before returning `saved`) confirms the new values cleanly.
+    const savedScale: AppPreferences = {
+      ...basePrefs,
+      display_name: "Other",
+      theme: "dark",
+      default_scale_mode: "actual",
+      hud_pinned: false,
+    };
+    const savedPin: AppPreferences = {
+      ...basePrefs,
+      display_name: "Other",
+      theme: "dark",
+      default_scale_mode: "actual",
+      hud_pinned: true,
+    };
     await act(async () => {
-      pendingViewerPatches[0].resolve({
-        ...basePrefs,
-        display_name: "Other",
-        theme: "dark",
-        default_scale_mode: "actual",
-        hud_pinned: false,
-      });
-      pendingViewerPatches[1].resolve({
-        ...basePrefs,
-        display_name: "Other",
-        theme: "dark",
-        default_scale_mode: "actual",
-        hud_pinned: true,
-      });
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, savedScale);
+      pendingViewerPatches[0].resolve(savedScale);
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, savedPin);
+      pendingViewerPatches[1].resolve(savedPin);
     });
     await flushAsync();
 
@@ -2758,5 +2763,364 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
     expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+  });
+
+  it("f001_viewer_isolates_pending_scale_and_pin_intent_from_earlier_events_and_stale_replies", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    stubViewerGlobals();
+
+    const pendingPatches: Array<{
+      args: Record<string, unknown>;
+      resolve: (value: AppPreferences) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "get_session_bridge_info":
+          return {
+            session_id: String(args?.sessionId ?? "s-f001"),
+            ws_url: "ws://127.0.0.1:45123",
+            ws_token: "test-token",
+            max_inflight: 4,
+          };
+        case "get_session_snapshot":
+          return makeActiveSessionSnapshot(String(args?.sessionId ?? "s-f001"));
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_preferences":
+          return {
+            ...basePrefs,
+            default_scale_mode: "fit",
+            hud_pinned: false,
+          } satisfies AppPreferences;
+        case "patch_viewer_preferences":
+          return new Promise<AppPreferences>((resolve, reject) => {
+            pendingPatches.push({ args: args ?? {}, resolve, reject });
+          });
+        default:
+          return undefined;
+      }
+    });
+
+    const { container } = mount(<RemoteSessionWindow sessionId="s-f001" />);
+    await flushAsync();
+
+    // (a) Rapid Fit -> Actual (Save 1) -> Fit (Save 2) and unpinned -> pinned (Save 1) -> unpinned (Save 2).
+    await clickElement(findButtonByText(container, "适应")!);
+    await clickElement(findButtonByText(container, "1:1")!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="固定顶部工具栏"]')!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="取消固定工具栏"]')!);
+
+    expect(pendingPatches).toHaveLength(4);
+    expect(pendingPatches[0].args.defaultScaleMode).toBe("actual");
+    expect(pendingPatches[1].args.defaultScaleMode).toBe("fit");
+    expect(pendingPatches[2].args.hudPinned).toBe(true);
+    expect(pendingPatches[3].args.hudPinned).toBe(false);
+
+    // Deliver Save 1's PREFERENCES_CHANGED_TOPIC (Actual / pinned) while Save 2 (Fit / unpinned) is still pending.
+    const save1Scale: AppPreferences = {
+      ...basePrefs,
+      default_scale_mode: "actual",
+      hud_pinned: false,
+    };
+    const save1Pin: AppPreferences = {
+      ...basePrefs,
+      default_scale_mode: "actual",
+      hud_pinned: true,
+    };
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save1Scale);
+      pendingPatches[0].resolve(save1Scale);
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save1Pin);
+      pendingPatches[2].resolve(save1Pin);
+    });
+    await flushAsync();
+
+    // HUD MUST still reflect pending Save 2 (Fit / unpinned), NOT Save 1's Actual / pinned!
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(findButtonByText(container, "1:1")).toBeNull();
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).toBeNull();
+
+    // Another click right now MUST compute from pending Fit / unpinned (-> Actual / pinned).
+    await clickElement(findButtonByText(container, "适应")!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="固定顶部工具栏"]')!);
+    expect(pendingPatches).toHaveLength(6);
+    expect(pendingPatches[4].args.defaultScaleMode).toBe("actual");
+    expect(pendingPatches[5].args.hudPinned).toBe(true);
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+
+    // Settle Save 2 (Fit / unpinned) while Save 3 (Actual / pinned) is still pending, then settle Save 3.
+    const save2Scale: AppPreferences = { ...basePrefs, default_scale_mode: "fit", hud_pinned: true };
+    const save2Pin: AppPreferences = { ...basePrefs, default_scale_mode: "fit", hud_pinned: false };
+    const save3Scale: AppPreferences = {
+      ...basePrefs,
+      default_scale_mode: "actual",
+      hud_pinned: false,
+    };
+    const save3Pin: AppPreferences = { ...basePrefs, default_scale_mode: "actual", hud_pinned: true };
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save2Scale);
+      pendingPatches[1].resolve(save2Scale);
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save2Pin);
+      pendingPatches[3].resolve(save2Pin);
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save3Scale);
+      pendingPatches[4].resolve(save3Scale);
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save3Pin);
+      pendingPatches[5].resolve(save3Pin);
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+
+    // Reset to Fit / unpinned via authoritative event and test clean Save 2 success settling to Fit / unpinned.
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...basePrefs,
+        default_scale_mode: "fit",
+        hud_pinned: false,
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    await clickElement(findButtonByText(container, "适应")!);
+    await clickElement(findButtonByText(container, "1:1")!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="固定顶部工具栏"]')!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="取消固定工具栏"]')!);
+    expect(pendingPatches).toHaveLength(10);
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save1Scale);
+      pendingPatches[6].resolve(save1Scale);
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save1Pin);
+      pendingPatches[8].resolve(save1Pin);
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(findButtonByText(container, "1:1")).toBeNull();
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save2Scale);
+      pendingPatches[7].resolve(save2Scale);
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save2Pin);
+      pendingPatches[9].resolve(save2Pin);
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(findButtonByText(container, "1:1")).toBeNull();
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).toBeNull();
+
+    // (b) Rapid Fit -> Actual (Save 1 succeeds) -> Fit (Save 2 rejects) rolls back cleanly to Save 1's Actual / pinned.
+    await clickElement(findButtonByText(container, "适应")!);
+    await clickElement(findButtonByText(container, "1:1")!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="固定顶部工具栏"]')!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="取消固定工具栏"]')!);
+    expect(pendingPatches).toHaveLength(14);
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save1Scale);
+      pendingPatches[10].resolve(save1Scale);
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, save1Pin);
+      pendingPatches[12].resolve(save1Pin);
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+
+    await act(async () => {
+      pendingPatches[11].reject(new Error("scale save 2 rejected"));
+      pendingPatches[13].reject(new Error("pin save 2 rejected"));
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(findButtonByText(container, "适应")).toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).toBeNull();
+
+    // (c) Stale success reply after a newer PREFERENCES_CHANGED_TOPIC MUST settle to the newer event's state!
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...basePrefs,
+        default_scale_mode: "fit",
+        hud_pinned: false,
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    await clickElement(findButtonByText(container, "适应")!);
+    await clickElement(container.querySelector<HTMLButtonElement>('button[title="固定顶部工具栏"]')!);
+    expect(pendingPatches).toHaveLength(16);
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+
+    // Newer authoritative event restores Fit & unpinned before the stale Actual / pinned replies arrive.
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...basePrefs,
+        default_scale_mode: "fit",
+        hud_pinned: false,
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    await act(async () => {
+      pendingPatches[14].resolve({
+        ...basePrefs,
+        default_scale_mode: "actual",
+        hud_pinned: false,
+      });
+      pendingPatches[15].resolve({
+        ...basePrefs,
+        default_scale_mode: "actual",
+        hud_pinned: true,
+      });
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(findButtonByText(container, "1:1")).toBeNull();
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).toBeNull();
+  });
+
+  it("f002_preferences_view_preserves_pending_immediate_patch_across_unrelated_events_and_rolls_back_on_failure", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const initialPrefs: AppPreferences = {
+      ...basePrefs,
+      target_fps: "Fps60",
+      default_scale_mode: "fit",
+      hud_pinned: false,
+    };
+
+    const pendingPatches: Array<{
+      patch: PreferencesPatch;
+      resolve: (value: AppPreferences) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { patch?: PreferencesPatch }) => {
+      switch (cmd) {
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "get_host_service_status":
+          return {
+            daemon_connected: false,
+            daemon_pid: null,
+            autostart_installed: false,
+            path_mismatch: false,
+            hostd_binary_found: true,
+            hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+            registered_binary_path: null,
+            service_mechanism: "WindowsRegistryRun",
+            pending_approvals: [],
+            active_incoming: null,
+            preferences: null,
+          } satisfies HostServiceStatusDto;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return initialPrefs;
+        case "patch_preferences":
+          return new Promise<AppPreferences>((resolve, reject) => {
+            pendingPatches.push({ patch: args?.patch ?? {}, resolve, reject });
+          });
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    await clickElement(findButtonByText(container, "偏好设置")!);
+    await flushAsync();
+
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("false");
+
+    // Select 120 FPS and hold patch_preferences pending.
+    await clickElement(findButtonByText(container, "120")!);
+    await flushAsync();
+    expect(pendingPatches).toHaveLength(1);
+    expect(pendingPatches[0].patch).toEqual({ target_fps: "Fps120" });
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
+
+    // Unrelated remote HUD PREFERENCES_CHANGED_TOPIC still carrying target_fps: "Fps60" arrives.
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...initialPrefs,
+        default_scale_mode: "actual",
+        target_fps: "Fps60",
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    // Pending 120 FPS selection MUST NOT be overwritten back to 60!
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
+
+    // Commit 120 FPS (PREFERENCES_CHANGED_TOPIC + resolve).
+    const committed120: AppPreferences = {
+      ...initialPrefs,
+      default_scale_mode: "actual",
+      target_fps: "Fps120",
+    };
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, committed120);
+      pendingPatches[0].resolve(committed120);
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
+
+    // Next, select 144 FPS and hold pending while another unrelated PREFERENCES_CHANGED_TOPIC arrives.
+    await clickElement(findButtonByText(container, "144")!);
+    await flushAsync();
+    expect(pendingPatches).toHaveLength(2);
+    expect(pendingPatches[1].patch).toEqual({ target_fps: "Fps144" });
+    expect(findButtonByText(container, "144")?.getAttribute("data-active")).toBe("true");
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...committed120,
+        hud_pinned: true,
+        target_fps: "Fps120",
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    // Pending 144 FPS MUST stay active while in flight.
+    expect(findButtonByText(container, "144")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("false");
+
+    // Rejecting the 144 FPS save rolls back cleanly to 120 FPS and surfaces the error.
+    await act(async () => {
+      pendingPatches[1].reject(new Error("preferences write failed"));
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "144")?.getAttribute("data-active")).toBe("false");
+    expect(container.textContent).toContain("preferences write failed");
   });
 });

@@ -8,10 +8,10 @@ use sl_capture::{MockCapturer, MockCursorCapturer};
 use sl_clipboard::MockClipboard;
 use sl_core::{
     ActiveIncomingSessionInfo, AppPreferences, ControllerRuntime, ControllerRuntimeHooks,
-    ControllerSessionState, CoreError, CoreEvent, HostApprovalDecision, HostApprovalRequest,
-    HostBackends, HostConfirmAction, HostDaemonRuntime, HostRuntimeHooks, HostService,
-    HostServiceConfig, ManualClock, PortFallbackNotice, RawDiscoveredPeer, SystemClock,
-    TrustedPeerInfo, PENDING_EXPIRY_MS,
+    ControllerSessionState, CoreError, CoreEvent, CoreRuntime, CoreRuntimeHooks,
+    HostApprovalDecision, HostApprovalRequest, HostBackends, HostConfirmAction, HostDaemonRuntime,
+    HostRuntimeHooks, HostService, HostServiceConfig, ManualClock, PortFallbackNotice,
+    PreferencesPatch, RawDiscoveredPeer, SystemClock, TrustedPeerInfo, PENDING_EXPIRY_MS,
 };
 use sl_identity::{DeviceIdentity, TrustedPeerStore};
 use sl_input::MockInjector;
@@ -1244,6 +1244,10 @@ async fn controller_runtime_auto_applies_saved_video_preferences_on_connect() {
     )
     .await
     .expect("start host daemon");
+    assert_eq!(
+        host_daemon.get_preferences().default_quality,
+        QualityMode::Auto
+    );
     let host_port = host_daemon.local_device_info().quic_port;
 
     // Controller has persisted non-default video preferences (120 fps / Smooth / Cap1080p).
@@ -1319,6 +1323,21 @@ async fn controller_runtime_auto_applies_saved_video_preferences_on_connect() {
         matched,
         Some((120, 1920, 1080)),
         "ControllerRuntime must auto-apply persisted target_fps and default_resolution upon activation"
+    );
+
+    let quality_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut applied_quality = None;
+    while tokio::time::Instant::now() < quality_deadline {
+        applied_quality = host_daemon.debug_active_session_quality().await;
+        if applied_quality == Some(QualityMode::Smooth) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        applied_quality,
+        Some(QualityMode::Smooth),
+        "Host active session must auto-apply persisted QualityMode::Smooth (host default was Auto)"
     );
 
     ctrl.shutdown().await;
@@ -1629,4 +1648,161 @@ async fn failed_accepting_connections_save_keeps_live_admission_gate_closed() {
 
     ctrl.shutdown().await;
     host_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn online_viewer_only_patch_succeeds_when_receive_dir_becomes_invalid_file() {
+    let host_dir = tempdir().unwrap();
+    let prefs_path = host_dir.path().join("preferences.json");
+
+    let mut host_prefs = AppPreferences::for_test(host_dir.path());
+    host_prefs.display_name = "Viewer-Patch-Host".to_string();
+    let receive_dir = host_prefs.receive_dir.clone();
+    std::fs::create_dir_all(&receive_dir).expect("create initial receive_dir");
+    host_prefs.save(&prefs_path).expect("save initial prefs");
+
+    let (host_daemon, _host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        host_prefs.clone(),
+        HostRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start host daemon");
+    assert!(receive_dir.is_dir());
+
+    // Replace the previously valid receive_dir directory with a regular file after startup.
+    std::fs::remove_dir_all(&receive_dir).expect("remove receive_dir directory");
+    std::fs::write(&receive_dir, b"not-a-dir").expect("replace receive_dir with regular file");
+    assert!(receive_dir.is_file());
+
+    // Viewer-only patch does not change receive_dir or allowed_roots, so it must succeed and persist.
+    let patched = host_daemon
+        .patch_preferences(PreferencesPatch {
+            default_scale_mode: Some("actual".to_string()),
+            hud_pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("viewer-only patch must succeed when receive_dir is unchanged");
+    assert_eq!(patched.default_scale_mode, "actual");
+    assert!(patched.hud_pinned);
+
+    let on_disk = AppPreferences::load_or_default(&prefs_path).expect("reload persisted prefs");
+    assert_eq!(on_disk.default_scale_mode, "actual");
+    assert!(on_disk.hud_pinned);
+    assert_eq!(on_disk.receive_dir, receive_dir);
+
+    // Explicitly changing receive_dir to another regular file must still fail validation BEFORE saving.
+    let bad_receive_file = host_dir.path().join("other_not_a_dir");
+    std::fs::write(&bad_receive_file, b"not-a-dir-either").expect("create invalid target file");
+    let err = host_daemon
+        .patch_preferences(PreferencesPatch {
+            receive_dir: Some(bad_receive_file.clone()),
+            display_name: Some("Must-Not-Save".to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        err.is_err(),
+        "explicitly changing receive_dir to a regular file must fail validation"
+    );
+
+    let disk_after_fail =
+        AppPreferences::load_or_default(&prefs_path).expect("reload prefs after rejected path patch");
+    assert_eq!(disk_after_fail.receive_dir, receive_dir);
+    assert_eq!(disk_after_fail.display_name, "Viewer-Patch-Host");
+    assert_eq!(disk_after_fail.default_scale_mode, "actual");
+    assert!(disk_after_fail.hud_pinned);
+    assert_eq!(host_daemon.get_preferences().receive_dir, receive_dir);
+    assert_eq!(host_daemon.get_preferences().display_name, "Viewer-Patch-Host");
+
+    host_daemon.shutdown().await;
+
+    // Also verify the matching behavior on CoreRuntime::patch_preferences.
+    let core_dir = tempdir().unwrap();
+    let core_prefs_path = core_dir.path().join("preferences.json");
+    let mut core_prefs = AppPreferences::for_test(core_dir.path());
+    core_prefs.display_name = "Core-Viewer-Patch".to_string();
+    let core_receive_dir = core_prefs.receive_dir.clone();
+    std::fs::create_dir_all(&core_receive_dir).expect("create core receive_dir");
+    core_prefs
+        .save(&core_prefs_path)
+        .expect("save initial core prefs");
+
+    let (core_rt, _core_ev_rx) = CoreRuntime::start_with_hooks(
+        core_dir.path().to_path_buf(),
+        core_prefs,
+        CoreRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start core runtime");
+
+    std::fs::remove_dir_all(&core_receive_dir).expect("remove core receive_dir");
+    std::fs::write(&core_receive_dir, b"not-a-dir").expect("replace core receive_dir with file");
+
+    let core_patched = core_rt
+        .patch_preferences(PreferencesPatch {
+            default_scale_mode: Some("actual".to_string()),
+            hud_pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("CoreRuntime viewer-only patch must succeed when receive_dir is unchanged");
+    assert_eq!(core_patched.default_scale_mode, "actual");
+    assert!(core_patched.hud_pinned);
+    let core_disk =
+        AppPreferences::load_or_default(&core_prefs_path).expect("reload core prefs");
+    assert_eq!(core_disk.default_scale_mode, "actual");
+    assert!(core_disk.hud_pinned);
+
+    let core_bad_file = core_dir.path().join("core_other_not_a_dir");
+    std::fs::write(&core_bad_file, b"still-not-a-dir").expect("create bad core receive file");
+    let core_err = core_rt
+        .patch_preferences(PreferencesPatch {
+            receive_dir: Some(core_bad_file),
+            display_name: Some("Core-Must-Not-Save".to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        core_err.is_err(),
+        "CoreRuntime changing receive_dir to a regular file must fail before saving"
+    );
+    let core_disk_after =
+        AppPreferences::load_or_default(&core_prefs_path).expect("reload core prefs after failure");
+    assert_eq!(core_disk_after.receive_dir, core_receive_dir);
+    assert_eq!(core_disk_after.display_name, "Core-Viewer-Patch");
+
+    core_rt.shutdown().await;
 }

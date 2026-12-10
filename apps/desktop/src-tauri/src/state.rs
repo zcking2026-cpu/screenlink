@@ -213,6 +213,10 @@ pub struct AppState {
     host_cache: Arc<Mutex<CachedHostState>>,
     prefs_publish_lock: Mutex<()>,
     prefs_update_lock: tokio::sync::Mutex<()>,
+    /// Serializes remote HUD setting changes across live QUIC enqueue, `TrackedSession` update,
+    /// and durable preference persistence so overlapping commands never invert live vs. disk order.
+    /// Lock order: `hud_setting_lock -> sessions (sync, dropped immediately) -> prefs_update_lock -> hostd.lock / IPC -> prefs_publish_lock -> host_cache`.
+    hud_setting_lock: tokio::sync::Mutex<()>,
     service_meta_refreshing: AtomicBool,
     shutdown_once: AtomicBool,
 }
@@ -240,6 +244,7 @@ impl AppState {
             host_cache: Arc::new(Mutex::new(CachedHostState::default())),
             prefs_publish_lock: Mutex::new(()),
             prefs_update_lock: tokio::sync::Mutex::new(()),
+            hud_setting_lock: tokio::sync::Mutex::new(()),
             service_meta_refreshing: AtomicBool::new(false),
             shutdown_once: AtomicBool::new(false),
         }
@@ -1565,6 +1570,148 @@ impl AppState {
         }
     }
 
+    fn require_controller_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<ControllerSession>, String> {
+        self.controller
+            .get_controller_session(session_id)
+            .ok_or_else(|| format!("session not found: {session_id}"))
+    }
+
+    /// Serializes a remote HUD quality change across the live QUIC control stream,
+    /// `TrackedSession`, and durable preferences persistence so overlapping commands cannot
+    /// invert live session state vs. saved defaults.
+    pub async fn set_session_quality_and_persist(
+        &self,
+        session_id: &str,
+        mode: QualityMode,
+        emit_prefs: impl FnOnce(&AppPreferences),
+    ) -> Result<Option<String>, String> {
+        let _hud_guard = self.hud_setting_lock.lock().await;
+        let session = self.require_controller_session(session_id)?;
+        session
+            .set_quality_mode(mode)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.update_session_quality(session_id, mode);
+        match self
+            .apply_preferences_patch_and_emit(
+                PreferencesPatch {
+                    default_quality: Some(mode),
+                    ..Default::default()
+                },
+                emit_prefs,
+            )
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(err) => {
+                warn!(%err, ?mode, "failed to persist quality preference from remote HUD");
+                Ok(Some(err))
+            }
+        }
+    }
+
+    /// Serializes a remote HUD resolution preset change across the live QUIC control stream,
+    /// `TrackedSession`, and durable preferences persistence.
+    pub async fn set_session_resolution_and_persist(
+        &self,
+        session_id: &str,
+        preset: ResolutionPreset,
+        emit_prefs: impl FnOnce(&AppPreferences),
+    ) -> Result<Option<String>, String> {
+        let _hud_guard = self.hud_setting_lock.lock().await;
+        let session = self.require_controller_session(session_id)?;
+        session
+            .set_resolution_preset(preset)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.update_session_resolution(session_id, preset);
+        match self
+            .apply_preferences_patch_and_emit(
+                PreferencesPatch {
+                    default_resolution: Some(preset),
+                    ..Default::default()
+                },
+                emit_prefs,
+            )
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(err) => {
+                warn!(%err, ?preset, "failed to persist resolution preference from remote HUD");
+                Ok(Some(err))
+            }
+        }
+    }
+
+    /// Serializes a remote HUD target FPS change across the live QUIC control stream,
+    /// `TrackedSession`, and durable preferences persistence.
+    pub async fn set_session_target_fps_and_persist(
+        &self,
+        session_id: &str,
+        fps: TargetFps,
+        emit_prefs: impl FnOnce(&AppPreferences),
+    ) -> Result<Option<String>, String> {
+        let _hud_guard = self.hud_setting_lock.lock().await;
+        let session = self.require_controller_session(session_id)?;
+        session
+            .set_target_fps(fps)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.update_session_target_fps(session_id, fps);
+        match self
+            .apply_preferences_patch_and_emit(
+                PreferencesPatch {
+                    target_fps: Some(fps),
+                    ..Default::default()
+                },
+                emit_prefs,
+            )
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(err) => {
+                warn!(%err, ?fps, "failed to persist target FPS preference from remote HUD");
+                Ok(Some(err))
+            }
+        }
+    }
+
+    /// Serializes a remote HUD clipboard toggle across the live QUIC control stream,
+    /// `TrackedSession`, and durable preferences persistence.
+    pub async fn set_session_clipboard_and_persist(
+        &self,
+        session_id: &str,
+        enabled: bool,
+        emit_prefs: impl FnOnce(&AppPreferences),
+    ) -> Result<Option<String>, String> {
+        let _hud_guard = self.hud_setting_lock.lock().await;
+        let session = self.require_controller_session(session_id)?;
+        session
+            .set_clipboard_enabled(enabled)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.update_session_clipboard(session_id, enabled);
+        match self
+            .apply_preferences_patch_and_emit(
+                PreferencesPatch {
+                    clipboard_enabled: Some(enabled),
+                    ..Default::default()
+                },
+                emit_prefs,
+            )
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(err) => {
+                warn!(%err, enabled, "failed to persist clipboard preference from remote HUD");
+                Ok(Some(err))
+            }
+        }
+    }
+
     /// Build a live snapshot for `session_id`, enforcing caller window ownership.
     pub fn snapshot_for_window(
         &self,
@@ -1776,7 +1923,8 @@ mod tests {
     use sl_clipboard::MockClipboard;
     use sl_core::{
         ActiveIncomingSessionInfo, AppPreferences, ControllerRuntime, ControllerRuntimeHooks,
-        CoreEvent, HostApprovalRequest, HostDaemonRuntime, HostRuntimeHooks, SystemClock,
+        CoreEvent, HostApprovalRequest, HostConfirmAction, HostDaemonRuntime, HostRuntimeHooks,
+        SystemClock,
     };
     use sl_host_ipc::client::{HostClientNotification, HostIpcClient};
     use sl_host_ipc::protocol::HostIpcEvent;
@@ -3622,5 +3770,601 @@ mod tests {
         state.shutdown().await;
         ipc_b.shutdown().await;
         host_b.shutdown().await;
+    }
+
+    async fn wait_for_condition(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if pred() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    struct ActiveHudTestHarness {
+        _host_dir: tempfile::TempDir,
+        ctrl_dir: tempfile::TempDir,
+        host_runtime: Arc<HostDaemonRuntime>,
+        ipc_server: HostIpcServer,
+        state: Arc<AppState>,
+        session: Arc<ControllerSession>,
+        window_label: String,
+    }
+
+    impl ActiveHudTestHarness {
+        async fn start() -> Self {
+            let host_dir = tempdir().expect("create host tempdir");
+            let ctrl_dir = tempdir().expect("create controller tempdir");
+
+            let mut initial_prefs = AppPreferences::for_test(ctrl_dir.path());
+            initial_prefs.default_quality = QualityMode::Auto;
+            initial_prefs.default_resolution = ResolutionPreset::Logical1x;
+            initial_prefs.target_fps = TargetFps::Fps60;
+            initial_prefs.clipboard_enabled = true;
+            initial_prefs
+                .save(&ctrl_dir.path().join("preferences.json"))
+                .expect("save controller prefs");
+
+            let (controller, _ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+                ctrl_dir.path().to_path_buf(),
+                initial_prefs,
+                ControllerRuntimeHooks {
+                    os_kind: OsKind::current(),
+                    bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    shared_link_rate_limit_bps: None,
+                    clock: Arc::new(SystemClock::new()),
+                    controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+                },
+            )
+            .await
+            .expect("start ControllerRuntime");
+
+            // Pre-trust controller on remote mock host so ConfirmFirstUse immediately activates.
+            let ctrl_device_id = controller.local_device_info().device_id;
+            {
+                let mut store = TrustedPeerStore::load(host_dir.path().join("trusted_peers.json"))
+                    .expect("load host trusted store");
+                store
+                    .trust(TrustedPeerRecord {
+                        device_id: ctrl_device_id,
+                        display_name: "HUD-Test-Controller".to_string(),
+                        os_kind: OsKind::current(),
+                        trusted_at_unix: 1_700_000_000,
+                        last_connected_at_unix: 1_700_000_000,
+                        last_ip: "127.0.0.1".to_string(),
+                    })
+                    .expect("pre-trust controller on mock host");
+            }
+
+            let (host_runtime, ipc_server) = start_mock_host_daemon(host_dir.path()).await;
+            let host_port = host_runtime.local_device_info().quic_port;
+            assert!(host_port > 0, "mock hostd must bind an ephemeral QUIC port");
+
+            let (host_client, _host_ipc_rx) = HostIpcClient::start(ctrl_dir.path().to_path_buf());
+            let service_manager = ServiceManager::new(ctrl_dir.path().to_path_buf(), None);
+            let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+            let state = Arc::new(AppState::new(
+                ctrl_dir.path().to_path_buf(),
+                Arc::new(controller),
+                Arc::new(host_client),
+                Arc::new(service_manager),
+                Arc::new(ws_bridge),
+            ));
+
+            let session = state
+                .controller
+                .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+                .await
+                .expect("connect_manual to mock hostd");
+            let window_label = format!("session-{}", session.session_id());
+            state.register_session_window(&session, window_label.clone());
+            session
+                .confirm_host_identity(HostConfirmAction::ConfirmFirstUse)
+                .await
+                .expect("confirm host identity and activate session");
+            assert_eq!(session.state(), ControllerSessionState::Active);
+
+            assert!(
+                wait_for_condition(Duration::from_secs(3), || {
+                    let (_, applied_fps, pipeline_gen, _) = session.active_pipeline_state();
+                    pipeline_gen >= 1 && applied_fps == 60
+                })
+                .await,
+                "initial tile pipeline state must settle at 60 FPS before HUD tests"
+            );
+
+            Self {
+                _host_dir: host_dir,
+                ctrl_dir,
+                host_runtime,
+                ipc_server,
+                state,
+                session,
+                window_label,
+            }
+        }
+
+        async fn shutdown(self) {
+            self.state
+                .teardown_session(
+                    self.session.session_id(),
+                    SessionCloseReason::UserDisconnected,
+                    true,
+                )
+                .await;
+            self.state.shutdown().await;
+            self.ipc_server.shutdown().await;
+            self.host_runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_state_overlapping_hud_commands_preserve_live_and_disk_order() {
+        let harness = ActiveHudTestHarness::start().await;
+        let state = Arc::clone(&harness.state);
+        let session = Arc::clone(&harness.session);
+        let sid = session.session_id().to_string();
+        let win = harness.window_label.clone();
+        let prefs_path = harness.ctrl_dir.path().join("preferences.json");
+
+        // --- 1. QualityMode overlap: Smooth vs CrispText ---
+        {
+            let emitted = Arc::new(Mutex::new(Vec::<QualityMode>::new()));
+            let prefs_guard = state.prefs_update_lock.lock().await;
+
+            let state_a = Arc::clone(&state);
+            let sid_a = sid.clone();
+            let emitted_a = Arc::clone(&emitted);
+            let task_a = tokio::spawn(async move {
+                state_a
+                    .set_session_quality_and_persist(&sid_a, QualityMode::Smooth, |saved| {
+                        emitted_a
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(saved.default_quality);
+                    })
+                    .await
+            });
+
+            // Wait until Task A has acquired hud_setting_lock, enqueued live Smooth, updated
+            // TrackedSession to Smooth, and parked at prefs_update_lock (exact F-003 window).
+            assert!(
+                wait_for_condition(Duration::from_secs(2), || {
+                    state.hud_setting_lock.try_lock().is_err()
+                        && state
+                            .snapshot_for_window(&sid, &win)
+                            .map(|s| s.quality_mode == QualityMode::Smooth)
+                            .unwrap_or(false)
+                })
+                .await,
+                "Task A must pause after live quality update while holding hud_setting_lock"
+            );
+
+            let state_b = Arc::clone(&state);
+            let sid_b = sid.clone();
+            let emitted_b = Arc::clone(&emitted);
+            let task_b = tokio::spawn(async move {
+                state_b
+                    .set_session_quality_and_persist(&sid_b, QualityMode::CrispText, |saved| {
+                        emitted_b
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(saved.default_quality);
+                    })
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::task::yield_now().await;
+            assert!(!task_b.is_finished(), "Task B must wait behind hud_setting_lock");
+            assert_eq!(
+                state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot during overlap")
+                    .quality_mode,
+                QualityMode::Smooth,
+                "Task B must not mutate TrackedSession while Task A's persistence is in flight"
+            );
+
+            drop(prefs_guard);
+            let res_a = task_a.await.expect("join Task A");
+            let res_b = task_b.await.expect("join Task B");
+            assert_eq!(res_a, Ok(None));
+            assert_eq!(res_b, Ok(None));
+
+            assert_eq!(session.state(), ControllerSessionState::Active);
+            assert_eq!(
+                state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot after quality overlap")
+                    .quality_mode,
+                QualityMode::CrispText
+            );
+            assert_eq!(
+                AppPreferences::load_or_default(&prefs_path)
+                    .expect("reload prefs after quality overlap")
+                    .default_quality,
+                QualityMode::CrispText
+            );
+            assert_eq!(
+                *emitted.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![QualityMode::Smooth, QualityMode::CrispText]
+            );
+        }
+
+        // --- 2. ResolutionPreset overlap: Cap1080p vs Native ---
+        {
+            let emitted = Arc::new(Mutex::new(Vec::<ResolutionPreset>::new()));
+            let gen_before = session.active_pipeline_state().2;
+            let prefs_guard = state.prefs_update_lock.lock().await;
+
+            let state_a = Arc::clone(&state);
+            let sid_a = sid.clone();
+            let emitted_a = Arc::clone(&emitted);
+            let task_a = tokio::spawn(async move {
+                state_a
+                    .set_session_resolution_and_persist(
+                        &sid_a,
+                        ResolutionPreset::Cap1080p,
+                        |saved| {
+                            emitted_a
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(saved.default_resolution);
+                        },
+                    )
+                    .await
+            });
+
+            assert!(
+                wait_for_condition(Duration::from_secs(3), || {
+                    state.hud_setting_lock.try_lock().is_err()
+                        && state
+                            .snapshot_for_window(&sid, &win)
+                            .map(|s| s.resolution_preset == ResolutionPreset::Cap1080p)
+                            .unwrap_or(false)
+                        && session.active_pipeline_state().2 > gen_before
+                })
+                .await,
+                "Task A must apply Cap1080p on live host and TrackedSession before pausing"
+            );
+            let gen_after_a = session.active_pipeline_state().2;
+
+            let state_b = Arc::clone(&state);
+            let sid_b = sid.clone();
+            let emitted_b = Arc::clone(&emitted);
+            let task_b = tokio::spawn(async move {
+                state_b
+                    .set_session_resolution_and_persist(
+                        &sid_b,
+                        ResolutionPreset::Native,
+                        |saved| {
+                            emitted_b
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(saved.default_resolution);
+                        },
+                    )
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::task::yield_now().await;
+            assert!(!task_b.is_finished());
+            assert_eq!(
+                state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot during resolution overlap")
+                    .resolution_preset,
+                ResolutionPreset::Cap1080p
+            );
+            assert_eq!(
+                session.active_pipeline_state().2,
+                gen_after_a,
+                "Task B must not trigger a live resolution rollover while Task A holds hud_setting_lock"
+            );
+
+            drop(prefs_guard);
+            assert_eq!(task_a.await.expect("join res Task A"), Ok(None));
+            assert_eq!(task_b.await.expect("join res Task B"), Ok(None));
+
+            assert!(
+                wait_for_condition(Duration::from_secs(3), || {
+                    session.active_pipeline_state().2 > gen_after_a
+                })
+                .await,
+                "live host must receive Task B's Native resolution rollover after release"
+            );
+            assert_eq!(
+                state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot after resolution overlap")
+                    .resolution_preset,
+                ResolutionPreset::Native
+            );
+            assert_eq!(
+                AppPreferences::load_or_default(&prefs_path)
+                    .expect("reload prefs after resolution overlap")
+                    .default_resolution,
+                ResolutionPreset::Native
+            );
+            assert_eq!(
+                *emitted.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![ResolutionPreset::Cap1080p, ResolutionPreset::Native]
+            );
+        }
+
+        // --- 3. TargetFps overlap: Fps30 vs Fps60 ---
+        {
+            let emitted = Arc::new(Mutex::new(Vec::<TargetFps>::new()));
+            let prefs_guard = state.prefs_update_lock.lock().await;
+
+            let state_a = Arc::clone(&state);
+            let sid_a = sid.clone();
+            let emitted_a = Arc::clone(&emitted);
+            let task_a = tokio::spawn(async move {
+                state_a
+                    .set_session_target_fps_and_persist(&sid_a, TargetFps::Fps30, |saved| {
+                        emitted_a
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(saved.target_fps);
+                    })
+                    .await
+            });
+
+            assert!(
+                wait_for_condition(Duration::from_secs(3), || {
+                    state.hud_setting_lock.try_lock().is_err()
+                        && state
+                            .snapshot_for_window(&sid, &win)
+                            .map(|s| s.target_fps == TargetFps::Fps30)
+                            .unwrap_or(false)
+                        && session.active_pipeline_state().1 == 30
+                })
+                .await,
+                "Task A must apply 30 FPS on live host and TrackedSession before pausing"
+            );
+
+            let state_b = Arc::clone(&state);
+            let sid_b = sid.clone();
+            let emitted_b = Arc::clone(&emitted);
+            let task_b = tokio::spawn(async move {
+                state_b
+                    .set_session_target_fps_and_persist(&sid_b, TargetFps::Fps60, |saved| {
+                        emitted_b
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(saved.target_fps);
+                    })
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::task::yield_now().await;
+            assert!(!task_b.is_finished());
+            assert_eq!(
+                state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot during fps overlap")
+                    .target_fps,
+                TargetFps::Fps30
+            );
+            assert_eq!(
+                session.active_pipeline_state().1,
+                30,
+                "Task B must not change live host FPS while Task A holds hud_setting_lock"
+            );
+
+            drop(prefs_guard);
+            assert_eq!(task_a.await.expect("join fps Task A"), Ok(None));
+            assert_eq!(task_b.await.expect("join fps Task B"), Ok(None));
+
+            assert!(
+                wait_for_condition(Duration::from_secs(3), || {
+                    session.active_pipeline_state().1 == 60
+                })
+                .await,
+                "live host must converge to Task B's 60 FPS after release"
+            );
+            assert_eq!(
+                state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot after fps overlap")
+                    .target_fps,
+                TargetFps::Fps60
+            );
+            assert_eq!(
+                AppPreferences::load_or_default(&prefs_path)
+                    .expect("reload prefs after fps overlap")
+                    .target_fps,
+                TargetFps::Fps60
+            );
+            assert_eq!(
+                *emitted.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![TargetFps::Fps30, TargetFps::Fps60]
+            );
+        }
+
+        // --- 4. Clipboard enabled overlap: false vs true ---
+        {
+            let emitted = Arc::new(Mutex::new(Vec::<bool>::new()));
+            let prefs_guard = state.prefs_update_lock.lock().await;
+
+            let state_a = Arc::clone(&state);
+            let sid_a = sid.clone();
+            let emitted_a = Arc::clone(&emitted);
+            let task_a = tokio::spawn(async move {
+                state_a
+                    .set_session_clipboard_and_persist(&sid_a, false, |saved| {
+                        emitted_a
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(saved.clipboard_enabled);
+                    })
+                    .await
+            });
+
+            assert!(
+                wait_for_condition(Duration::from_secs(2), || {
+                    state.hud_setting_lock.try_lock().is_err()
+                        && !session.clipboard_enabled()
+                        && state
+                            .snapshot_for_window(&sid, &win)
+                            .map(|s| !s.clipboard_enabled)
+                            .unwrap_or(false)
+                })
+                .await,
+                "Task A must disable clipboard on live session and TrackedSession before pausing"
+            );
+
+            let state_b = Arc::clone(&state);
+            let sid_b = sid.clone();
+            let emitted_b = Arc::clone(&emitted);
+            let task_b = tokio::spawn(async move {
+                state_b
+                    .set_session_clipboard_and_persist(&sid_b, true, |saved| {
+                        emitted_b
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(saved.clipboard_enabled);
+                    })
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::task::yield_now().await;
+            assert!(!task_b.is_finished());
+            assert!(
+                !session.clipboard_enabled(),
+                "Task B must not flip live ControllerSession clipboard flag while blocked"
+            );
+            assert!(
+                !state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot during clipboard overlap")
+                    .clipboard_enabled
+            );
+
+            drop(prefs_guard);
+            assert_eq!(task_a.await.expect("join clipboard Task A"), Ok(None));
+            assert_eq!(task_b.await.expect("join clipboard Task B"), Ok(None));
+
+            assert!(session.clipboard_enabled());
+            assert!(
+                state
+                    .snapshot_for_window(&sid, &win)
+                    .expect("snapshot after clipboard overlap")
+                    .clipboard_enabled
+            );
+            assert!(
+                AppPreferences::load_or_default(&prefs_path)
+                    .expect("reload prefs after clipboard overlap")
+                    .clipboard_enabled
+            );
+            assert_eq!(
+                *emitted.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![false, true]
+            );
+        }
+
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_hud_setting_returns_warning_on_persistence_failure_while_updating_live_session()
+    {
+        let harness = ActiveHudTestHarness::start().await;
+        let sid = harness.session.session_id().to_string();
+        let win = harness.window_label.clone();
+        let prefs_path = harness.ctrl_dir.path().join("preferences.json");
+
+        // Block preferences.json with a directory so offline persistence fails deterministically
+        // across Windows, macOS, and Linux.
+        std::fs::remove_file(&prefs_path).expect("remove initial preferences.json");
+        std::fs::create_dir(&prefs_path).expect("replace preferences.json with directory");
+
+        let mut emitted = Vec::new();
+        let quality_warning = harness
+            .state
+            .set_session_quality_and_persist(&sid, QualityMode::CrispText, |saved| {
+                emitted.push(saved.clone());
+            })
+            .await
+            .expect("live quality command must still succeed when disk persistence fails");
+        assert!(
+            quality_warning.as_deref().is_some_and(|w| !w.is_empty()),
+            "quality persistence failure must return a non-empty warning"
+        );
+        assert!(
+            emitted.is_empty(),
+            "failed persistence must not emit preferences-changed"
+        );
+        assert_eq!(
+            harness
+                .state
+                .snapshot_for_window(&sid, &win)
+                .expect("snapshot after failed quality persist")
+                .quality_mode,
+            QualityMode::CrispText
+        );
+
+        let clipboard_warning = harness
+            .state
+            .set_session_clipboard_and_persist(&sid, false, |saved| {
+                emitted.push(saved.clone());
+            })
+            .await
+            .expect("live clipboard command must still succeed when disk persistence fails");
+        assert!(
+            clipboard_warning.as_deref().is_some_and(|w| !w.is_empty()),
+            "clipboard persistence failure must return a non-empty warning"
+        );
+        assert!(emitted.is_empty());
+        assert!(
+            !harness.session.clipboard_enabled(),
+            "live ControllerSession clipboard flag must still update on persistence failure"
+        );
+        assert!(
+            !harness
+                .state
+                .snapshot_for_window(&sid, &win)
+                .expect("snapshot after failed clipboard persist")
+                .clipboard_enabled
+        );
+
+        let fps_warning = harness
+            .state
+            .set_session_target_fps_and_persist(&sid, TargetFps::Fps30, |saved| {
+                emitted.push(saved.clone());
+            })
+            .await
+            .expect("live target FPS command must still succeed when disk persistence fails");
+        assert!(
+            fps_warning.as_deref().is_some_and(|w| !w.is_empty()),
+            "target FPS persistence failure must return a non-empty warning"
+        );
+        assert!(emitted.is_empty());
+        assert_eq!(
+            harness
+                .state
+                .snapshot_for_window(&sid, &win)
+                .expect("snapshot after failed fps persist")
+                .target_fps,
+            TargetFps::Fps30
+        );
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                harness.session.active_pipeline_state().1 == 30
+            })
+            .await,
+            "live host pipeline must still apply 30 FPS despite disk persistence failure"
+        );
+
+        harness.shutdown().await;
     }
 }
