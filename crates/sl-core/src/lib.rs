@@ -27,7 +27,7 @@ pub use host::{
     PENDING_REJECT_COOLDOWN_MS,
 };
 pub use host_runtime::{HostDaemonRuntime, HostRuntimeHooks};
-pub use preferences::AppPreferences;
+pub use preferences::{normalize_scale_mode, AppPreferences};
 pub use runtime::{CoreRuntime, CoreRuntimeHooks, HostBackendFactory, HostBackendTuple};
 
 #[derive(Debug, thiserror::Error)]

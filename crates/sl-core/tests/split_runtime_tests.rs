@@ -16,7 +16,8 @@ use sl_core::{
 use sl_identity::{DeviceIdentity, TrustedPeerStore};
 use sl_input::MockInjector;
 use sl_protocol::{
-    DisplayInfo, OsKind, PermissionReport, PhysicalKeyCode, SessionCloseReason,
+    DisplayInfo, OsKind, PermissionReport, PhysicalKeyCode, QualityMode, ResolutionPreset,
+    SessionCloseReason, TargetFps,
 };
 use sl_transfer::AllowedRootsPolicy;
 use sl_transport::{QuicTransport, QuicTransportConfig};
@@ -1136,5 +1137,190 @@ async fn host_daemon_snapshot_stays_consistent_across_remote_transitions() {
     ctrl2.shutdown().await;
     let _ = confirm2.await;
     ctrl1.shutdown().await;
+    host_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_daemon_persists_accepting_connections_across_restart() {
+    let host_dir = tempdir().unwrap();
+    let prefs_path = host_dir.path().join("preferences.json");
+    let mut initial_prefs = AppPreferences::for_test(host_dir.path());
+    initial_prefs.display_name = "Persist-Accepting-Host".to_string();
+    initial_prefs.save(&prefs_path).expect("save initial prefs");
+
+    let start_daemon = |prefs: AppPreferences| {
+        HostDaemonRuntime::start_with_hooks(
+            host_dir.path().to_path_buf(),
+            prefs,
+            HostRuntimeHooks {
+                os_kind: OsKind::MacOS,
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                enable_discovery: false,
+                shared_link_rate_limit_bps: None,
+                clock: Arc::new(SystemClock::new()),
+                permission_checker: Arc::new(granted_permissions),
+                host_backend_factory: Arc::new(|| {
+                    Ok((
+                        Box::new(MockCapturer::new(default_displays())),
+                        Box::new(MockCursorCapturer::new()),
+                        Box::new(MockInjector::new()),
+                        Box::new(MockClipboard::new()),
+                    ))
+                }),
+            },
+        )
+    };
+
+    let (daemon1, _ev1) = start_daemon(initial_prefs).await.expect("start daemon1");
+    assert!(daemon1.local_device_info().accepting_connections);
+    daemon1
+        .set_accepting_connections(false)
+        .await
+        .expect("disable accepting");
+    assert!(!daemon1.local_device_info().accepting_connections);
+    assert!(!daemon1.discovery_beacon_snapshot().accepting_connections);
+    daemon1.shutdown().await;
+
+    let reloaded_prefs = AppPreferences::load_or_default(&prefs_path).expect("reload prefs");
+    assert!(!reloaded_prefs.accepting_connections);
+
+    let (daemon2, _ev2) = start_daemon(reloaded_prefs).await.expect("restart daemon2");
+    assert!(
+        !daemon2.local_device_info().accepting_connections,
+        "accepting_connections=false must persist across HostDaemonRuntime restart"
+    );
+    assert!(!daemon2.discovery_beacon_snapshot().accepting_connections);
+
+    daemon2
+        .set_accepting_connections(true)
+        .await
+        .expect("re-enable accepting");
+    daemon2.shutdown().await;
+
+    let reloaded_again = AppPreferences::load_or_default(&prefs_path).expect("reload prefs again");
+    assert!(reloaded_again.accepting_connections);
+}
+
+#[tokio::test]
+async fn controller_runtime_auto_applies_saved_video_preferences_on_connect() {
+    let host_dir = tempdir().unwrap();
+    let ctrl_dir = tempdir().unwrap();
+
+    // Host has default prefs (60 fps / Auto / Logical1x) on a 120 Hz HiDPI display
+    // where Logical1x = 1280x720, Cap1080p = 1920x1080, Native = 2560x1440.
+    let mut host_prefs = AppPreferences::for_test(host_dir.path());
+    host_prefs.display_name = "Default-Settings-Host".to_string();
+    let (host_daemon, mut host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        host_prefs,
+        HostRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(vec![DisplayInfo {
+                        id: 0,
+                        name: "Retina 120Hz".to_string(),
+                        width_px: 2560,
+                        height_px: 1440,
+                        logical_width: 1280,
+                        logical_height: 720,
+                        scale_factor: 2.0,
+                        x: 0,
+                        y: 0,
+                        is_primary: true,
+                        refresh_hz: Some(120),
+                    }])),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start host daemon");
+    let host_port = host_daemon.local_device_info().quic_port;
+
+    // Controller has persisted non-default video preferences (120 fps / Smooth / Cap1080p).
+    let mut ctrl_prefs = AppPreferences::for_test(ctrl_dir.path());
+    ctrl_prefs.display_name = "Saved-Prefs-Controller".to_string();
+    ctrl_prefs.target_fps = TargetFps::Fps120;
+    ctrl_prefs.default_quality = QualityMode::Smooth;
+    ctrl_prefs.default_resolution = ResolutionPreset::Cap1080p;
+    ctrl_prefs.clipboard_enabled = false;
+    ctrl_prefs
+        .save(&ctrl_dir.path().join("preferences.json"))
+        .expect("save controller prefs");
+
+    let loaded_ctrl_prefs =
+        AppPreferences::load_or_default(&ctrl_dir.path().join("preferences.json"))
+            .expect("reload controller prefs");
+    let (ctrl, mut ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.path().to_path_buf(),
+        loaded_ctrl_prefs,
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start controller");
+
+    let session = ctrl
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("connect to host");
+
+    let confirm_sess = Arc::clone(&session);
+    let confirm_task = tokio::spawn(async move {
+        confirm_sess
+            .confirm_host_identity(HostConfirmAction::ConfirmFirstUse)
+            .await
+    });
+
+    let req_id = recv_event_matching(&mut host_ev_rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::HostApprovalRequested(req) => Some(req.request_id),
+        _ => None,
+    })
+    .await
+    .expect("approval request");
+    host_daemon
+        .submit_host_approval(req_id, HostApprovalDecision::AllowOnce)
+        .await
+        .expect("allow session");
+    confirm_task
+        .await
+        .expect("confirm join")
+        .expect("confirm ok");
+
+    // Without calling `session.set_target_fps` or `session.set_resolution_preset`, the Host must
+    // automatically adopt the controller's saved Cap1080p (1920x1080) and 120 fps settings!
+    let matched = recv_event_matching(&mut ctrl_ev_rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::VideoPipelineChanged {
+            applied_fps,
+            coded_width,
+            coded_height,
+            ..
+        } if *applied_fps == 120 && *coded_width == 1920 && *coded_height == 1080 => {
+            Some((*applied_fps, *coded_width, *coded_height))
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        matched,
+        Some((120, 1920, 1080)),
+        "ControllerRuntime must auto-apply persisted target_fps and default_resolution upon activation"
+    );
+
+    ctrl.shutdown().await;
     host_daemon.shutdown().await;
 }

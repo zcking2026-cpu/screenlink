@@ -58,6 +58,14 @@ const PENDING_MEDIA_ORDER_TIMEOUT: Duration = Duration::from_millis(500);
 const KEYFRAME_REQUEST_THROTTLE: Duration = Duration::from_millis(250);
 const MAX_GENERATION_META_ENTRIES: usize = 16;
 
+/// Optional controller video defaults applied automatically upon session activation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ControllerInitialVideoPrefs {
+    pub target_fps: TargetFps,
+    pub quality_mode: QualityMode,
+    pub resolution_preset: ResolutionPreset,
+}
+
 /// Configuration and injected clipboard backend for [`ControllerSession::connect_with_backends`].
 pub struct ControllerConfig {
     pub display_name: String,
@@ -334,6 +342,7 @@ pub struct ControllerSession {
     display_name: String,
     os_kind: OsKind,
     max_texture_size: u32,
+    initial_video_prefs: Option<ControllerInitialVideoPrefs>,
     clipboard_enabled: Arc<AtomicBool>,
     clipboard_poll_interval: Duration,
     clipboard_backend: Mutex<Option<Box<dyn ClipboardBackend>>>,
@@ -379,6 +388,7 @@ impl ControllerSession {
             config,
             event_tx,
             None,
+            None,
         )
         .await
     }
@@ -393,6 +403,7 @@ impl ControllerSession {
         config: ControllerConfig,
         event_tx: mpsc::Sender<CoreEvent>,
         on_created: Option<Box<dyn FnOnce(Arc<Self>) + Send>>,
+        initial_video_prefs: Option<ControllerInitialVideoPrefs>,
     ) -> Result<Arc<Self>, CoreError> {
         let remote_addr = parse_target_addr(&selection.addr)?;
         selection.addr = remote_addr.to_string();
@@ -435,6 +446,7 @@ impl ControllerSession {
             display_name: config.display_name,
             os_kind: config.os_kind,
             max_texture_size: config.max_texture_size.max(2048),
+            initial_video_prefs,
             clipboard_enabled: Arc::new(AtomicBool::new(config.clipboard_enabled)),
             clipboard_poll_interval: config.clipboard_poll_interval,
             clipboard_backend: Mutex::new(Some(config.clipboard)),
@@ -955,7 +967,7 @@ impl ControllerSession {
         // Spawn background HwVideoQueue 200ms expiry & deferred throttled rollover flush worker.
         tasks.push(tokio::spawn(run_controller_hw_queue_maintenance(
             Arc::clone(self),
-            ctrl_sender,
+            ctrl_sender.clone(),
         )));
 
         // Spawn lightweight 500ms Ping/Pong heartbeat & non-starving TelemetryUpdated emitter
@@ -994,6 +1006,19 @@ impl ControllerSession {
                     "session closed during activation".into(),
                 ));
             }
+        }
+
+        // Apply saved controller video preferences FIFO on the control stream BEFORE emitting
+        // `ControllerSessionActivated` (and before WebCodecs `SetVideoPipeline` arrives) so the
+        // remote Host immediately adopts the controller's persisted quality/resolution/FPS.
+        if let Some(video_prefs) = self.initial_video_prefs {
+            let _ = ctrl_sender.send_nowait(ControlMessage::SetQualityMode(
+                video_prefs.quality_mode,
+            ));
+            let _ = ctrl_sender.send_nowait(ControlMessage::SetResolutionPreset(
+                video_prefs.resolution_preset,
+            ));
+            let _ = ctrl_sender.send_nowait(ControlMessage::SetTargetFps(video_prefs.target_fps));
         }
 
         emit_core_event(

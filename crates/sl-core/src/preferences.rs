@@ -11,6 +11,23 @@ use crate::CoreError;
 
 const MAX_TEMP_ATTEMPTS: usize = 16;
 
+fn default_accepting_connections() -> bool {
+    true
+}
+
+fn default_scale_mode() -> String {
+    "fit".to_string()
+}
+
+/// Normalizes persisted remote viewport scale mode to `"fit"` or `"actual"`.
+pub fn normalize_scale_mode(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("actual") {
+        "actual"
+    } else {
+        "fit"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
     pub display_name: String,
@@ -24,6 +41,12 @@ pub struct AppPreferences {
     pub receive_dir: PathBuf,
     pub allowed_roots: Vec<PathBuf>,
     pub theme: String,
+    #[serde(default = "default_accepting_connections")]
+    pub accepting_connections: bool,
+    #[serde(default = "default_scale_mode")]
+    pub default_scale_mode: String,
+    #[serde(default)]
+    pub hud_pinned: bool,
 }
 
 impl Default for AppPreferences {
@@ -46,6 +69,9 @@ impl Default for AppPreferences {
             receive_dir,
             allowed_roots,
             theme: "system".to_string(),
+            accepting_connections: default_accepting_connections(),
+            default_scale_mode: default_scale_mode(),
+            hud_pinned: false,
         }
     }
 }
@@ -66,6 +92,9 @@ impl AppPreferences {
             receive_dir: receive_dir.clone(),
             allowed_roots: vec![base_dir.to_path_buf(), receive_dir],
             theme: "system".to_string(),
+            accepting_connections: default_accepting_connections(),
+            default_scale_mode: default_scale_mode(),
+            hud_pinned: false,
         }
     }
 
@@ -170,4 +199,55 @@ fn atomic_write_json(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         return Err(err.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_preferences_json_defaults_new_fields_and_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("preferences.json");
+
+        // Legacy payload missing `accepting_connections`, `default_scale_mode`, and `hud_pinned`.
+        let legacy_json = serde_json::json!({
+            "display_name": "Legacy Mac",
+            "quic_port": 27890,
+            "discovery_port": 27891,
+            "target_fps": "Fps120",
+            "default_quality": "Smooth",
+            "default_resolution": "Native",
+            "clipboard_enabled": false,
+            "map_cmd_to_ctrl": false,
+            "receive_dir": dir.path().join("rx"),
+            "allowed_roots": [dir.path()],
+            "theme": "dark"
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let loaded = AppPreferences::load_or_default(&path).expect("load legacy prefs");
+        assert_eq!(loaded.display_name, "Legacy Mac");
+        assert_eq!(loaded.target_fps, TargetFps::Fps120);
+        assert_eq!(loaded.default_quality, QualityMode::Smooth);
+        assert_eq!(loaded.default_resolution, ResolutionPreset::Native);
+        assert!(!loaded.clipboard_enabled);
+        assert!(!loaded.map_cmd_to_ctrl);
+        assert_eq!(loaded.theme, "dark");
+        assert!(loaded.accepting_connections);
+        assert_eq!(loaded.default_scale_mode, "fit");
+        assert!(!loaded.hud_pinned);
+
+        let mut updated = loaded;
+        updated.accepting_connections = false;
+        updated.default_scale_mode = normalize_scale_mode("ACTUAL").to_string();
+        updated.hud_pinned = true;
+        updated.save(&path).expect("save updated prefs");
+
+        let reloaded = AppPreferences::load_or_default(&path).expect("reload updated prefs");
+        assert!(!reloaded.accepting_connections);
+        assert_eq!(reloaded.default_scale_mode, "actual");
+        assert!(reloaded.hud_pinned);
+        assert_eq!(normalize_scale_mode("unexpected"), "fit");
+    }
 }

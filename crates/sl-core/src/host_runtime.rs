@@ -120,7 +120,7 @@ impl HostDaemonRuntime {
                 &identity,
                 &prefs,
                 hooks.as_host_start_params(),
-                true,
+                prefs.accepting_connections,
                 &raw_event_tx,
             )
             .await
@@ -140,7 +140,7 @@ impl HostDaemonRuntime {
         };
 
         let host_active = host_opt.is_some();
-        let accepting_connections = host_active;
+        let accepting_connections = host_active && prefs.accepting_connections;
 
         let beacon = DiscoveryBeacon {
             protocol_version: PROTOCOL_VERSION,
@@ -250,7 +250,7 @@ impl HostDaemonRuntime {
                 &self.identity,
                 &prefs,
                 self.hooks.as_host_start_params(),
-                true,
+                prefs.accepting_connections,
                 &self.raw_event_tx,
             )
             .await?;
@@ -263,12 +263,13 @@ impl HostDaemonRuntime {
 
             let updated_beacon = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let accepting = st.prefs.accepting_connections;
                 st.permission_report = report.clone();
                 st.effective_quic_port = actual_port;
                 st.host_active = true;
-                st.accepting_connections = true;
+                st.accepting_connections = accepting;
                 st.beacon.quic_port = actual_port;
-                st.beacon.accepting_connections = true;
+                st.beacon.accepting_connections = accepting;
                 st.beacon.clone()
             };
             self.push_beacon_update(updated_beacon);
@@ -376,10 +377,17 @@ impl HostDaemonRuntime {
                 "host service is gated by platform permissions".into(),
             ));
         };
+        let mut updated_prefs = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.prefs.clone()
+        };
+        updated_prefs.accepting_connections = accepting;
         host.set_accepting_connections(accepting).await?;
+        updated_prefs.save(&self.config_dir.join("preferences.json"))?;
 
         let beacon = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.prefs.accepting_connections = accepting;
             st.accepting_connections = accepting;
             st.beacon.accepting_connections = accepting;
             st.beacon.clone()
@@ -397,20 +405,30 @@ impl HostDaemonRuntime {
             .clone()
     }
 
-    pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), CoreError> {
+    pub async fn update_preferences(&self, mut prefs: AppPreferences) -> Result<(), CoreError> {
+        prefs.default_scale_mode =
+            crate::preferences::normalize_scale_mode(&prefs.default_scale_mode).to_string();
         let allowed_roots = build_allowed_roots(&prefs)?;
         let host_guard = self.host.lock().await;
         prefs.save(&self.config_dir.join("preferences.json"))?;
 
-        let beacon = {
+        let (beacon, accepting_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_accepting = st.accepting_connections;
+            let next_accepting = st.host_active && prefs.accepting_connections;
             st.prefs = prefs.clone();
+            st.accepting_connections = next_accepting;
             st.beacon.display_name = prefs.display_name.clone();
-            st.beacon.clone()
+            st.beacon.accepting_connections = next_accepting;
+            (st.beacon.clone(), prev_accepting != next_accepting)
         };
         self.push_beacon_update(beacon);
 
         if let Some(host) = host_guard.as_ref() {
+            if accepting_changed {
+                host.set_accepting_connections(prefs.accepting_connections)
+                    .await?;
+            }
             host.update_live_settings(
                 prefs.display_name,
                 prefs.target_fps,

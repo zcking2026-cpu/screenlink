@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export const CORE_EVENT_TOPIC = "screenlink://core-event";
 export const HOST_DAEMON_STATE_TOPIC = "screenlink://host-daemon-state";
+export const PREFERENCES_CHANGED_TOPIC = "screenlink://preferences-changed";
 
 // --- Protocol & Core DTOs (matching Rust serde JSON shapes 100% verbatim) ---
 
@@ -355,6 +356,9 @@ export interface AppPreferences {
   receive_dir: string;
   allowed_roots: string[];
   theme: "system" | "light" | "dark" | string;
+  accepting_connections: boolean;
+  default_scale_mode: "fit" | "actual" | string;
+  hud_pinned: boolean;
 }
 
 export type CoreEvent =
@@ -443,6 +447,11 @@ export const tauriApi = {
     invoke<void>("set_accepting_connections", { accepting }),
   getPreferences: () => invoke<AppPreferences>("get_preferences"),
   updatePreferences: (prefs: AppPreferences) => invoke<void>("update_preferences", { prefs }),
+  patchViewerPreferences: (patch: { defaultScaleMode?: "fit" | "actual"; hudPinned?: boolean }) =>
+    invoke<AppPreferences>("patch_viewer_preferences", {
+      defaultScaleMode: patch.defaultScaleMode ?? null,
+      hudPinned: patch.hudPinned ?? null,
+    }),
   connectDiscoveredPeer: (prefixHex: string, addr: string, maxTextureSize: number) =>
     invoke<ConnectSessionResult>("connect_discovered_peer", {
       prefixHex,
@@ -523,6 +532,17 @@ export async function onHostDaemonState(
     return () => {};
   }
   return listen<HostServiceStatusDto>(HOST_DAEMON_STATE_TOPIC, (ev) => {
+    handler(ev.payload);
+  });
+}
+
+export async function onPreferencesChanged(
+  handler: (prefs: AppPreferences) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<AppPreferences>(PREFERENCES_CHANGED_TOPIC, (ev) => {
     handler(ev.payload);
   });
 }

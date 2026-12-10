@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sl_core::{
-    AppPreferences, ControllerSession, ControllerSessionState, CoreEvent, DiscoveredPeerInfo,
-    HostApprovalDecision, HostConfirmAction, TrustedPeerInfo,
+    normalize_scale_mode, AppPreferences, ControllerSession, ControllerSessionState, CoreEvent,
+    DiscoveredPeerInfo, HostApprovalDecision, HostConfirmAction, TrustedPeerInfo,
 };
 use sl_protocol::{
     AvcProfileSpec, DeviceId, DirEntry, DownloadKind, HwVideoModeCap, PermissionReport,
@@ -15,10 +15,11 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
+use tracing::warn;
 
 use crate::state::{AppState, HostServiceStatusDto, LocalInfoDto, SessionSnapshot};
 use crate::ws_bridge::{BridgeSessionBackend, SessionBridgeInfo};
-use crate::{CORE_EVENT_TOPIC, HOST_DAEMON_STATE_TOPIC};
+use crate::{CORE_EVENT_TOPIC, HOST_DAEMON_STATE_TOPIC, PREFERENCES_CHANGED_TOPIC};
 
 const SERVICE_RECONNECT_WAIT: Duration = Duration::from_millis(1500);
 
@@ -323,10 +324,14 @@ pub async fn disconnect_active_host_session(state: State<'_, AppState>) -> Resul
 
 #[tauri::command]
 pub async fn set_accepting_connections(
+    app: AppHandle,
     state: State<'_, AppState>,
     accepting: bool,
 ) -> Result<(), String> {
-    state.set_accepting_connections(accepting).await
+    state.set_accepting_connections(accepting).await?;
+    let updated = state.get_preferences();
+    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &updated);
+    Ok(())
 }
 
 #[tauri::command]
@@ -336,10 +341,35 @@ pub fn get_preferences(state: State<'_, AppState>) -> Result<AppPreferences, Str
 
 #[tauri::command]
 pub async fn update_preferences(
+    app: AppHandle,
     state: State<'_, AppState>,
     prefs: AppPreferences,
 ) -> Result<(), String> {
-    state.update_preferences(prefs).await
+    state.update_preferences(prefs).await?;
+    let updated = state.get_preferences();
+    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &updated);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn patch_viewer_preferences(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    default_scale_mode: Option<String>,
+    hud_pinned: Option<bool>,
+) -> Result<AppPreferences, String> {
+    let saved = state
+        .patch_preferences(|prefs| {
+            if let Some(scale_mode) = default_scale_mode {
+                prefs.default_scale_mode = normalize_scale_mode(&scale_mode).to_string();
+            }
+            if let Some(pinned) = hud_pinned {
+                prefs.hud_pinned = pinned;
+            }
+        })
+        .await?;
+    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+    Ok(saved)
 }
 
 // --- Controller Session Commands ---
@@ -453,6 +483,7 @@ pub async fn switch_display(
 
 #[tauri::command]
 pub async fn set_quality_mode(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     mode: QualityMode,
@@ -463,11 +494,25 @@ pub async fn set_quality_mode(
         .await
         .map_err(|e| e.to_string())?;
     state.update_session_quality(&session_id, mode);
+    match state
+        .patch_preferences(|prefs| {
+            prefs.default_quality = mode;
+        })
+        .await
+    {
+        Ok(saved) => {
+            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+        }
+        Err(err) => {
+            warn!(%err, ?mode, "failed to persist quality preference from remote HUD");
+        }
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn set_resolution_preset(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     preset: ResolutionPreset,
@@ -478,11 +523,25 @@ pub async fn set_resolution_preset(
         .await
         .map_err(|e| e.to_string())?;
     state.update_session_resolution(&session_id, preset);
+    match state
+        .patch_preferences(|prefs| {
+            prefs.default_resolution = preset;
+        })
+        .await
+    {
+        Ok(saved) => {
+            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+        }
+        Err(err) => {
+            warn!(%err, ?preset, "failed to persist resolution preference from remote HUD");
+        }
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn set_target_fps(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     fps: TargetFps,
@@ -493,6 +552,19 @@ pub async fn set_target_fps(
         .await
         .map_err(|e| e.to_string())?;
     state.update_session_target_fps(&session_id, fps);
+    match state
+        .patch_preferences(|prefs| {
+            prefs.target_fps = fps;
+        })
+        .await
+    {
+        Ok(saved) => {
+            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+        }
+        Err(err) => {
+            warn!(%err, ?fps, "failed to persist target FPS preference from remote HUD");
+        }
+    }
     Ok(())
 }
 
@@ -518,6 +590,7 @@ pub async fn negotiate_video_codec(
 
 #[tauri::command]
 pub async fn set_clipboard_enabled(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     enabled: bool,
@@ -528,6 +601,19 @@ pub async fn set_clipboard_enabled(
         .await
         .map_err(|e| e.to_string())?;
     state.update_session_clipboard(&session_id, enabled);
+    match state
+        .patch_preferences(|prefs| {
+            prefs.clipboard_enabled = enabled;
+        })
+        .await
+    {
+        Ok(saved) => {
+            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+        }
+        Err(err) => {
+            warn!(%err, enabled, "failed to persist clipboard preference from remote HUD");
+        }
+    }
     Ok(())
 }
 

@@ -50,6 +50,7 @@ import {
   formatRejectReason,
   onCoreEvent,
   onNativeDragDrop,
+  onPreferencesChanged,
   setCurrentWindowTitle,
   tauriApi,
   toggleWindowFullscreen,
@@ -1624,7 +1625,14 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
+    let unlistenPrefs: (() => void) | null = null;
     let receivedLiveLifecycleEvent = false;
+    let hydratedInitialSettings = false;
+    let deferredActivation: {
+      displays: DisplayInfo[];
+      capabilities: HostCapabilities;
+      displayId: number;
+    } | null = null;
 
     const handleEvent = (ev: CoreEvent) => {
       if (!active) return;
@@ -1664,16 +1672,24 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
             !initialHwProbeStartedRef.current &&
             payload.capabilities.supported_hw_codecs?.includes("H264")
           ) {
-            initialHwProbeStartedRef.current = true;
-            const maxTex = rendererRef.current?.maxTextureSizeLimit ?? maxTextureSizeRef.current;
-            const extras = collectDisplayExtraModes(
-              payload.displays,
-              resolutionPresetRef.current,
-              targetFpsRef.current,
-              maxTex,
-              requestedDisplayIdRef.current
-            );
-            void negotiateHwVideoEnvelope(extras);
+            if (!hydratedInitialSettings) {
+              deferredActivation = {
+                displays: payload.displays,
+                capabilities: payload.capabilities,
+                displayId: primary?.id ?? requestedDisplayIdRef.current,
+              };
+            } else {
+              initialHwProbeStartedRef.current = true;
+              const maxTex = rendererRef.current?.maxTextureSizeLimit ?? maxTextureSizeRef.current;
+              const extras = collectDisplayExtraModes(
+                payload.displays,
+                resolutionPresetRef.current,
+                targetFpsRef.current,
+                maxTex,
+                requestedDisplayIdRef.current
+              );
+              void negotiateHwVideoEnvelope(extras);
+            }
           }
         }
         return;
@@ -1774,7 +1790,16 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
     };
 
     const init = async () => {
-      unlisten = await onCoreEvent(handleEvent);
+      const [coreUnlisten, prefsUnlisten] = await Promise.all([
+        onCoreEvent(handleEvent),
+        onPreferencesChanged((nextPrefs) => {
+          if (!active) return;
+          setMapCmdToCtrlPref(nextPrefs.map_cmd_to_ctrl);
+          setDefaultReceiveDir(nextPrefs.receive_dir);
+        }),
+      ]);
+      unlisten = coreUnlisten;
+      unlistenPrefs = prefsUnlisten;
       if (!active) return;
 
       const [snapRes, prefsRes, localRes] = await Promise.allSettled([
@@ -1791,6 +1816,8 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       if (prefsRes.status === "fulfilled") {
         setMapCmdToCtrlPref(prefsRes.value.map_cmd_to_ctrl);
         setDefaultReceiveDir(prefsRes.value.receive_dir);
+        setScaleMode(prefsRes.value.default_scale_mode === "actual" ? "actual" : "fit");
+        setHudPinned(Boolean(prefsRes.value.hud_pinned));
       }
 
       if (snapRes.status === "fulfilled") {
@@ -1847,20 +1874,44 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
         if (snap.host_info) {
           void setCurrentWindowTitle(`ScreenLink — ${snap.host_info.display_name}`);
         }
+        hydratedInitialSettings = true;
+        const probeDisplays = deferredActivation?.displays ?? snap.displays;
+        const probeCaps = deferredActivation?.capabilities ?? snap.capabilities;
+        const probeDisplayId = deferredActivation?.displayId ?? snap.active_display_id;
+        deferredActivation = null;
         if (
-          snap.state === "Active" &&
+          (sessionStateRef.current === "Active" || snap.state === "Active") &&
           !initialHwProbeStartedRef.current &&
-          snap.capabilities?.supported_hw_codecs?.includes("H264")
+          probeCaps?.supported_hw_codecs?.includes("H264")
         ) {
           initialHwProbeStartedRef.current = true;
           const maxTex = rendererRef.current?.maxTextureSizeLimit ?? maxTextureSizeRef.current;
           const extras = collectDisplayExtraModes(
-            snap.displays,
+            probeDisplays,
             snap.resolution_preset,
             snap.target_fps,
             maxTex,
-            snap.active_display_id
+            probeDisplayId
           );
+          void negotiateHwVideoEnvelope(extras);
+        }
+      } else {
+        hydratedInitialSettings = true;
+        if (
+          deferredActivation !== null &&
+          !initialHwProbeStartedRef.current &&
+          deferredActivation.capabilities.supported_hw_codecs?.includes("H264")
+        ) {
+          initialHwProbeStartedRef.current = true;
+          const maxTex = rendererRef.current?.maxTextureSizeLimit ?? maxTextureSizeRef.current;
+          const extras = collectDisplayExtraModes(
+            deferredActivation.displays,
+            resolutionPresetRef.current,
+            targetFpsRef.current,
+            maxTex,
+            deferredActivation.displayId
+          );
+          deferredActivation = null;
           void negotiateHwVideoEnvelope(extras);
         }
       }
@@ -1870,6 +1921,7 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
     return () => {
       active = false;
       unlisten?.();
+      unlistenPrefs?.();
     };
   }, [
     sessionId,
@@ -2074,7 +2126,9 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           visible={hudVisible}
           pinned={hudPinned}
           onTogglePin={() => {
-            setHudPinned((p) => !p);
+            const next = !hudPinned;
+            setHudPinned(next);
+            void tauriApi.patchViewerPreferences({ hudPinned: next }).catch(() => {});
             inputRef.current?.focusIme();
           }}
           peerName={peerLabel}
@@ -2084,7 +2138,9 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           onSwitchDisplay={(id) => void handleSwitchDisplay(id)}
           scaleMode={scaleMode}
           onToggleScaleMode={() => {
-            setScaleMode((m) => (m === "fit" ? "actual" : "fit"));
+            const next: ScaleMode = scaleMode === "fit" ? "actual" : "fit";
+            setScaleMode(next);
+            void tauriApi.patchViewerPreferences({ defaultScaleMode: next }).catch(() => {});
             inputRef.current?.focusIme();
           }}
           qualityMode={qualityMode}

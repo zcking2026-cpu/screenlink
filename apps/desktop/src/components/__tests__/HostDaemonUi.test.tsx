@@ -9,6 +9,7 @@ import {
   HOST_DAEMON_STATE_TOPIC,
   type HostServiceStatusDto,
   type LocalInfoDto,
+  PREFERENCES_CHANGED_TOPIC,
   type PermissionReport,
   formatServiceMechanism,
 } from "../../lib/tauriApi";
@@ -134,6 +135,9 @@ const basePrefs: AppPreferences = {
   receive_dir: "/Users/test/Downloads",
   allowed_roots: ["/Users/test/Desktop"],
   theme: "system",
+  accepting_connections: true,
+  default_scale_mode: "fit",
+  hud_pinned: false,
 };
 
 const noopAsync = vi.fn(async () => {});
@@ -1279,5 +1283,72 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
 
     expect(submitted).toHaveLength(2);
     expect(submitted[1].allowed_roots).toEqual(["/root/three"]);
+  });
+
+  it("app_syncs_preferences_view_when_remote_hud_emits_preferences_changed", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "get_host_service_status":
+          return {
+            daemon_connected: false,
+            daemon_pid: null,
+            autostart_installed: false,
+            path_mismatch: false,
+            hostd_binary_found: true,
+            hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+            registered_binary_path: null,
+            service_mechanism: "WindowsRegistryRun",
+            pending_approvals: [],
+            active_incoming: null,
+            preferences: null,
+          } satisfies HostServiceStatusDto;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return basePrefs;
+        default:
+          return undefined;
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    // Open Preferences tab
+    const prefsTab = findButtonByText(container, "偏好设置");
+    expect(prefsTab).not.toBeNull();
+    await clickElement(prefsTab!);
+    await flushAsync();
+
+    // Simulate RemoteSessionWindow persisting HUD changes while daemon is offline
+    const hudUpdatedPrefs: AppPreferences = {
+      ...basePrefs,
+      target_fps: "Fps120",
+      default_quality: "Smooth",
+      default_resolution: "Native",
+      default_scale_mode: "actual",
+      hud_pinned: true,
+      theme: "dark",
+    };
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, hudUpdatedPrefs);
+    });
+    await flushAsync();
+
+    const fps120Btn = findButtonByText(container, "120");
+    const smoothBtn = findButtonByText(container, "流畅 (低延迟)");
+    const nativeBtn = findButtonByText(container, "原生");
+    expect(fps120Btn?.getAttribute("data-active")).toBe("true");
+    expect(smoothBtn?.getAttribute("data-active")).toBe("true");
+    expect(nativeBtn?.getAttribute("data-active")).toBe("true");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
   });
 });

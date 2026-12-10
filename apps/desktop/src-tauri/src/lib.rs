@@ -22,6 +22,7 @@ use crate::ws_bridge::WsBridgeServer;
 
 pub const CORE_EVENT_TOPIC: &str = "screenlink://core-event";
 pub const HOST_DAEMON_STATE_TOPIC: &str = "screenlink://host-daemon-state";
+pub const PREFERENCES_CHANGED_TOPIC: &str = "screenlink://preferences-changed";
 
 const STALE_METADATA_PASSIVE_GRACE: Duration = Duration::from_millis(500);
 
@@ -43,7 +44,9 @@ fn resolve_config_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::E
     if let Ok(override_dir) = std::env::var("SCREENLINK_CONFIG_DIR") {
         let trimmed = override_dir.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            return Ok(sl_host_ipc::absolutize_config_dir(std::path::Path::new(
+                trimmed,
+            )));
         }
     }
     Ok(app.path().app_config_dir()?)
@@ -269,6 +272,7 @@ pub fn run() {
             commands::set_accepting_connections,
             commands::get_preferences,
             commands::update_preferences,
+            commands::patch_viewer_preferences,
             commands::connect_discovered_peer,
             commands::connect_manual_peer,
             commands::confirm_host_identity,

@@ -24,6 +24,7 @@ import {
   isTauriRuntime,
   onCoreEvent,
   onHostDaemonState,
+  onPreferencesChanged,
   tauriApi,
 } from "./lib/tauriApi";
 import { probeWebGl2MaxTextureSize } from "./lib/webglRenderer";
@@ -72,6 +73,9 @@ function arePreferencesEqual(a: AppPreferences, b: AppPreferences): boolean {
     a.map_cmd_to_ctrl === b.map_cmd_to_ctrl &&
     a.receive_dir === b.receive_dir &&
     a.theme === b.theme &&
+    a.accepting_connections === b.accepting_connections &&
+    a.default_scale_mode === b.default_scale_mode &&
+    a.hud_pinned === b.hud_pinned &&
     a.allowed_roots.length === b.allowed_roots.length &&
     a.allowed_roots.every((root, idx) => root === b.allowed_roots[idx])
   );
@@ -328,17 +332,26 @@ function MainAppWindow() {
       }
     };
 
+    const handlePreferencesChanged = (nextPrefs: AppPreferences) => {
+      if (!active) return;
+      prefsEpochRef.current += 1;
+      setPrefs((prev) => (prev && arePreferencesEqual(prev, nextPrefs) ? prev : nextPrefs));
+      applyDocumentTheme(nextPrefs.theme);
+    };
+
     const startup = async () => {
-      const [unlistenCore, unlistenDaemon] = await Promise.all([
+      const [unlistenCore, unlistenDaemon, unlistenPrefs] = await Promise.all([
         onCoreEvent(handleEvent),
         onHostDaemonState(handleDaemonState),
+        onPreferencesChanged(handlePreferencesChanged),
       ]);
       if (!active) {
         unlistenCore();
         unlistenDaemon();
+        unlistenPrefs();
         return;
       }
-      unlisteners.push(unlistenCore, unlistenDaemon);
+      unlisteners.push(unlistenCore, unlistenDaemon, unlistenPrefs);
 
       const startDaemonEpoch = daemonStateEpochRef.current;
       const startDeltaEpoch = approvalDeltaEpochRef.current;
@@ -720,10 +733,27 @@ export function App() {
   // Sync theme in standalone session windows too so drawer & verify sheets match user preference
   useEffect(() => {
     if (!sessionId || !isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onPreferencesChanged((p) => {
+      if (active) applyDocumentTheme(p.theme);
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
     void tauriApi
       .getPreferences()
-      .then((p) => applyDocumentTheme(p.theme))
+      .then((p) => {
+        if (active) applyDocumentTheme(p.theme);
+      })
       .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, [sessionId]);
 
   if (sessionId) {

@@ -192,6 +192,7 @@ pub struct AppState {
     pub ws_bridge: Arc<WsBridgeServer>,
     sessions: Arc<Mutex<HashMap<String, TrackedSession>>>,
     host_cache: Arc<Mutex<CachedHostState>>,
+    prefs_update_lock: tokio::sync::Mutex<()>,
     service_meta_refreshing: AtomicBool,
     shutdown_once: AtomicBool,
 }
@@ -217,6 +218,7 @@ impl AppState {
             ws_bridge,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             host_cache: Arc::new(Mutex::new(CachedHostState::default())),
+            prefs_update_lock: tokio::sync::Mutex::new(()),
             service_meta_refreshing: AtomicBool::new(false),
             shutdown_once: AtomicBool::new(false),
         }
@@ -300,22 +302,30 @@ impl AppState {
         }
     }
 
-    fn apply_online_preferences_update(&self, prefs: AppPreferences) -> Result<(), String> {
+    fn apply_online_preferences_update(&self, prefs: AppPreferences) -> Result<AppPreferences, String> {
         {
             let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut snap) = cache.snapshot {
                 snap.preferences = prefs.clone();
                 snap.local_info.display_name = prefs.display_name.clone();
+                snap.local_info.accepting_connections =
+                    snap.local_info.host_active && prefs.accepting_connections;
             }
         }
         // Daemon is the single writer to `preferences.json` while online.
         self.controller
-            .update_local_preferences(prefs, false)
+            .update_local_preferences(prefs.clone(), false)
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(prefs)
     }
 
-    pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), String> {
+    async fn update_preferences_locked(
+        &self,
+        mut prefs: AppPreferences,
+    ) -> Result<AppPreferences, String> {
+        prefs.default_scale_mode =
+            sl_core::normalize_scale_mode(&prefs.default_scale_mode).to_string();
+
         if self.host_client.is_connected() {
             match self
                 .host_client
@@ -343,9 +353,9 @@ impl AppState {
                 // Hold `hostd.lock` across the direct disk write so `hostd` cannot start and
                 // load stale preferences concurrently.
                 self.controller
-                    .update_local_preferences(prefs, true)
+                    .update_local_preferences(prefs.clone(), true)
                     .map_err(|e| e.to_string())?;
-                Ok(())
+                Ok(prefs)
             }
             Err(HostIpcError::AlreadyRunning) => {
                 let conn = self.connect_oneshot_ipc().await?;
@@ -368,6 +378,23 @@ impl AppState {
             }
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), String> {
+        let _guard = self.prefs_update_lock.lock().await;
+        self.update_preferences_locked(prefs).await.map(|_| ())
+    }
+
+    /// Serializes a read-modify-write preference patch against `update_preferences` so rapid HUD
+    /// toggles across windows never race or clobber concurrent main-window edits.
+    pub async fn patch_preferences<F>(&self, mutate: F) -> Result<AppPreferences, String>
+    where
+        F: FnOnce(&mut AppPreferences),
+    {
+        let _guard = self.prefs_update_lock.lock().await;
+        let mut next = self.get_preferences();
+        mutate(&mut next);
+        self.update_preferences_locked(next).await
     }
 
     pub async fn list_discovered_peers_dto(&self) -> Vec<DiscoveredPeerInfo> {
@@ -599,6 +626,7 @@ impl AppState {
     }
 
     pub async fn set_accepting_connections(&self, accepting: bool) -> Result<(), String> {
+        let _guard = self.prefs_update_lock.lock().await;
         let resp = self
             .host_client
             .request(IpcRequest::SetAcceptingConnections { accepting })
@@ -606,9 +634,18 @@ impl AppState {
             .map_err(map_host_ipc_err)?;
         match resp {
             IpcResponsePayload::Ack => {
-                let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref mut snap) = cache.snapshot {
-                    snap.local_info.accepting_connections = accepting;
+                let updated_prefs = {
+                    let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut snap) = cache.snapshot {
+                        snap.local_info.accepting_connections = accepting;
+                        snap.preferences.accepting_connections = accepting;
+                        Some(snap.preferences.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(prefs) = updated_prefs {
+                    let _ = self.controller.update_local_preferences(prefs, false);
                 }
                 Ok(())
             }
@@ -2113,6 +2150,127 @@ mod tests {
 
         state_prefs.shutdown().await;
         state_revoke.shutdown().await;
+        ipc_server.shutdown().await;
+        host_runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_patch_preferences_persists_online_and_offline_and_normalizes_scale_mode()
+    {
+        let dir = tempdir().unwrap();
+        let prefs_path = dir.path().join("preferences.json");
+        let mut initial_prefs = AppPreferences::for_test(dir.path());
+        initial_prefs.display_name = "Keep-My-Name".to_string();
+        initial_prefs.save(&prefs_path).expect("save initial prefs");
+
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), initial_prefs.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let (host_client, mut host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        // Offline patch preserves unrelated fields, normalizes scale mode, and writes preferences.json.
+        let saved_offline = state
+            .patch_preferences(|p| {
+                p.target_fps = TargetFps::Fps120;
+                p.default_resolution = ResolutionPreset::Native;
+                p.default_scale_mode = "ACTUAL".to_string();
+                p.hud_pinned = true;
+            })
+            .await
+            .expect("offline patch_preferences");
+        assert_eq!(saved_offline.display_name, "Keep-My-Name");
+        assert_eq!(saved_offline.target_fps, TargetFps::Fps120);
+        assert_eq!(saved_offline.default_resolution, ResolutionPreset::Native);
+        assert_eq!(saved_offline.default_scale_mode, "actual");
+        assert!(saved_offline.hud_pinned);
+
+        let disk_offline =
+            AppPreferences::load_or_default(&prefs_path).expect("reload offline prefs");
+        assert_eq!(disk_offline.target_fps, TargetFps::Fps120);
+        assert_eq!(disk_offline.default_resolution, ResolutionPreset::Native);
+        assert_eq!(disk_offline.default_scale_mode, "actual");
+        assert!(disk_offline.hud_pinned);
+
+        // Now start a live host daemon loading the persisted preferences from disk (matching real
+        // `screenlink-hostd`) and connect IPC.
+        let daemon_prefs =
+            AppPreferences::load_or_default(&prefs_path).expect("daemon loads persisted prefs");
+        let (host_runtime, host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+            dir.path().to_path_buf(),
+            daemon_prefs,
+            HostRuntimeHooks {
+                os_kind: OsKind::current(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                enable_discovery: false,
+                shared_link_rate_limit_bps: None,
+                clock: Arc::new(SystemClock::new()),
+                permission_checker: Arc::new(granted_permissions),
+                host_backend_factory: Arc::new(|| {
+                    Ok((
+                        Box::new(MockCapturer::new(test_displays())),
+                        Box::new(MockCursorCapturer::new()),
+                        Box::new(MockInjector::new()),
+                        Box::new(MockClipboard::new()),
+                    ))
+                }),
+            },
+        )
+        .await
+        .expect("start HostDaemonRuntime with persisted prefs");
+        let host_runtime = Arc::new(host_runtime);
+        let (ipc_server, _shutdown_rx) = HostIpcServer::start(
+            dir.path().to_path_buf(),
+            Arc::clone(&host_runtime),
+            host_ev_rx,
+            None,
+        )
+        .await
+        .expect("start HostIpcServer");
+        state.host_client.trigger_reconnect();
+        let connected_notif = tokio::time::timeout(Duration::from_secs(3), host_ipc_rx.recv())
+            .await
+            .expect("connect timeout")
+            .expect("connect notif");
+        state.apply_host_notification(&connected_notif);
+        assert_eq!(state.get_preferences().target_fps, TargetFps::Fps120);
+        assert_eq!(state.get_preferences().default_scale_mode, "actual");
+        assert!(state.get_preferences().hud_pinned);
+
+        // Online patch routes through hostd IPC, normalizes invalid scale_mode to "fit", and updates disk.
+        let saved_online = state
+            .patch_preferences(|p| {
+                p.default_quality = QualityMode::Smooth;
+                p.clipboard_enabled = false;
+                p.default_scale_mode = "bogus".to_string();
+                p.hud_pinned = false;
+            })
+            .await
+            .expect("online patch_preferences");
+        assert_eq!(saved_online.display_name, "Keep-My-Name");
+        assert_eq!(saved_online.default_quality, QualityMode::Smooth);
+        assert!(!saved_online.clipboard_enabled);
+        assert_eq!(saved_online.default_scale_mode, "fit");
+        assert!(!saved_online.hud_pinned);
+
+        let disk_online =
+            AppPreferences::load_or_default(&prefs_path).expect("reload online prefs");
+        assert_eq!(disk_online.default_quality, QualityMode::Smooth);
+        assert!(!disk_online.clipboard_enabled);
+        assert_eq!(disk_online.default_scale_mode, "fit");
+        assert!(!disk_online.hud_pinned);
+        assert_eq!(host_runtime.get_preferences().default_quality, QualityMode::Smooth);
+
+        state.shutdown().await;
         ipc_server.shutdown().await;
         host_runtime.shutdown().await;
     }

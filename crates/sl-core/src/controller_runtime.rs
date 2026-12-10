@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::clock::{Clock, SystemClock};
-use crate::controller::{ControllerConfig, ControllerSession};
+use crate::controller::{ControllerConfig, ControllerInitialVideoPrefs, ControllerSession};
 use crate::events::{
     CoreEvent, DiscoveredPeerInfo, LocalDeviceInfo, RawDiscoveredPeer, CORE_EVENT_CHANNEL_CAPACITY,
 };
@@ -240,9 +240,11 @@ impl ControllerRuntime {
     /// while passive discovery is currently enabled.
     pub fn update_local_preferences(
         &self,
-        prefs: AppPreferences,
+        mut prefs: AppPreferences,
         persist_to_disk: bool,
     ) -> Result<(), CoreError> {
+        prefs.default_scale_mode =
+            crate::preferences::normalize_scale_mode(&prefs.default_scale_mode).to_string();
         if persist_to_disk {
             prefs.save(&self.config_dir.join("preferences.json"))?;
         }
@@ -320,6 +322,12 @@ impl ControllerRuntime {
                 .insert(sid_for_reg, sess);
         });
 
+        let initial_video_prefs = ControllerInitialVideoPrefs {
+            target_fps: prefs.target_fps,
+            quality_mode: prefs.default_quality,
+            resolution_preset: prefs.default_resolution,
+        };
+
         match ControllerSession::connect_with_backends_registered(
             session_id.clone(),
             self.controller_transport.clone(),
@@ -336,6 +344,7 @@ impl ControllerRuntime {
             },
             self.event_tx.clone(),
             Some(on_created),
+            Some(initial_video_prefs),
         )
         .await
         {
