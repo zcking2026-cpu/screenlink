@@ -111,6 +111,7 @@ struct CachedHostState {
     daemon_pid: Option<u32>,
     active_daemon_instance_id: Option<u64>,
     applied_daemon_prefs_revision: u64,
+    retired_daemon_instances: HashSet<u64>,
     snapshot: Option<HostDaemonSnapshot>,
     service_meta: Option<CachedServiceMeta>,
 }
@@ -353,7 +354,12 @@ impl AppState {
             let prev_rev = cache.applied_daemon_prefs_revision;
             let prev_prefs = cache.snapshot.as_ref().map(|s| s.preferences.clone());
 
-            let accepted = if allow_new_instance {
+            let retired = daemon_instance_id != 0
+                && cache.retired_daemon_instances.contains(&daemon_instance_id);
+
+            let accepted = if retired {
+                false
+            } else if allow_new_instance {
                 !(daemon_instance_id != 0
                     && prev_instance == Some(daemon_instance_id)
                     && revision < prev_rev)
@@ -399,18 +405,27 @@ impl AppState {
         }
     }
 
-    /// Retires any previously connected daemon instance under `prefs_publish_lock` after a
-    /// successful offline write (held under `hostd.lock`), ensuring cached reads immediately
-    /// return the offline commit and any still-buffered notifications from the dead daemon
-    /// instance cannot overwrite it before `Disconnected` arrives.
+    /// Retires any previously connected or handshaked daemon instances under `prefs_publish_lock`
+    /// after a successful offline write (held under `hostd.lock`), ensuring cached reads
+    /// immediately return the offline commit and any still-buffered notifications (including a
+    /// queued initial `Connected` handshake) from a dead pre-offline daemon cannot overwrite it.
     fn retire_previous_daemon_for_offline_commit(&self) {
+        let seen_instances = self.host_client.note_offline_commit();
         let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev_id) = cache.active_daemon_instance_id {
+            if prev_id != 0 {
+                cache.retired_daemon_instances.insert(prev_id);
+            }
+            cache.applied_daemon_prefs_revision = u64::MAX;
+        }
+        for id in seen_instances {
+            if id != 0 {
+                cache.retired_daemon_instances.insert(id);
+            }
+        }
         cache.daemon_connected = false;
         cache.daemon_pid = None;
         cache.snapshot = None;
-        if cache.active_daemon_instance_id.is_some() {
-            cache.applied_daemon_prefs_revision = u64::MAX;
-        }
     }
 
     pub async fn update_preferences_and_emit(
@@ -893,37 +908,54 @@ impl AppState {
                     .unwrap_or_else(|e| e.into_inner());
                 let fallback_prefs = self.controller.get_preferences();
 
-                let accepted_prefs = {
+                let (is_retired, accepted_prefs) = {
                     let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    let same_instance_and_stale = incoming_snap.daemon_instance_id != 0
-                        && cache.active_daemon_instance_id
-                            == Some(incoming_snap.daemon_instance_id)
-                        && incoming_snap.preferences_revision < cache.applied_daemon_prefs_revision;
-
-                    cache.daemon_connected = true;
-                    cache.daemon_pid = Some(*daemon_pid);
-
-                    if same_instance_and_stale {
-                        let newer_prefs = cache
-                            .snapshot
-                            .as_ref()
-                            .map(|s| s.preferences.clone())
-                            .unwrap_or(fallback_prefs);
-                        incoming_snap.preferences = newer_prefs.clone();
-                        incoming_snap.local_info.display_name = newer_prefs.display_name.clone();
-                        incoming_snap.local_info.accepting_connections =
-                            incoming_snap.local_info.host_active
-                                && newer_prefs.accepting_connections;
-                        incoming_snap.preferences_revision = cache.applied_daemon_prefs_revision;
-                        cache.snapshot = Some(incoming_snap);
-                        None
+                    if incoming_snap.daemon_instance_id != 0
+                        && cache
+                            .retired_daemon_instances
+                            .contains(&incoming_snap.daemon_instance_id)
+                    {
+                        (true, None)
                     } else {
-                        cache.active_daemon_instance_id = Some(incoming_snap.daemon_instance_id);
-                        cache.applied_daemon_prefs_revision = incoming_snap.preferences_revision;
-                        cache.snapshot = Some(incoming_snap);
-                        Some(incoming_prefs)
+                        let same_instance_and_stale = incoming_snap.daemon_instance_id != 0
+                            && cache.active_daemon_instance_id
+                                == Some(incoming_snap.daemon_instance_id)
+                            && incoming_snap.preferences_revision
+                                < cache.applied_daemon_prefs_revision;
+
+                        cache.daemon_connected = true;
+                        cache.daemon_pid = Some(*daemon_pid);
+
+                        if same_instance_and_stale {
+                            let newer_prefs = cache
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.preferences.clone())
+                                .unwrap_or(fallback_prefs);
+                            incoming_snap.preferences = newer_prefs.clone();
+                            incoming_snap.local_info.display_name =
+                                newer_prefs.display_name.clone();
+                            incoming_snap.local_info.accepting_connections =
+                                incoming_snap.local_info.host_active
+                                    && newer_prefs.accepting_connections;
+                            incoming_snap.preferences_revision =
+                                cache.applied_daemon_prefs_revision;
+                            cache.snapshot = Some(incoming_snap);
+                            (false, None)
+                        } else {
+                            cache.active_daemon_instance_id =
+                                Some(incoming_snap.daemon_instance_id);
+                            cache.applied_daemon_prefs_revision =
+                                incoming_snap.preferences_revision;
+                            cache.snapshot = Some(incoming_snap);
+                            (false, Some(incoming_prefs))
+                        }
                     }
                 };
+
+                if is_retired {
+                    return Vec::new();
+                }
 
                 self.controller.set_passive_discovery_enabled(false);
                 if let Some(prefs) = accepted_prefs {
@@ -963,8 +995,9 @@ impl AppState {
 
                     let same_or_uninit =
                         prev_instance.is_none() || prev_instance == Some(incoming_instance);
-                    let retired_by_offline_commit =
-                        prev_instance == Some(incoming_instance) && prev_rev == u64::MAX;
+                    let retired_by_offline_commit = (incoming_instance != 0
+                        && cache.retired_daemon_instances.contains(&incoming_instance))
+                        || (prev_instance == Some(incoming_instance) && prev_rev == u64::MAX);
 
                     if !same_or_uninit || retired_by_offline_commit {
                         (false, None, false)
@@ -3421,5 +3454,173 @@ mod tests {
         assert_eq!(state.controller.get_preferences(), fresh_b);
 
         state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_offline_commit_retires_unprocessed_initial_connected_and_allows_fresh_daemon() {
+        let dir = tempdir().expect("create tempdir");
+        let prefs_path = dir.path().join("preferences.json");
+        let mut initial = AppPreferences::for_test(dir.path());
+        initial.display_name = "Test-Hostd".to_string();
+        initial.target_fps = TargetFps::Fps60;
+        initial.save(&prefs_path).expect("save initial prefs");
+
+        // 1. Start real Daemon A (Fps60) and let HostIpcClient complete its initial handshake,
+        //    but HOLD Daemon A's first `Connected` notification without applying it to AppState.
+        let (host_a, ipc_a) = start_mock_host_daemon(dir.path()).await;
+        let instance_a = host_a.daemon_instance_id();
+
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), initial.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let (host_client, mut host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        let connected_a = tokio::time::timeout(Duration::from_secs(3), host_ipc_rx.recv())
+            .await
+            .expect("daemon A Connected timeout")
+            .expect("daemon A Connected notification");
+        assert!(
+            matches!(
+                &connected_a,
+                HostClientNotification::Connected { snapshot, .. }
+                    if snapshot.daemon_instance_id == instance_a
+                        && snapshot.preferences.target_fps == TargetFps::Fps60
+            ),
+            "expected initial Connected from daemon A with Fps60, got {connected_a:?}"
+        );
+        // AppState has NOT registered Daemon A yet!
+        assert!(!state.is_daemon_connected());
+
+        // 2. Shut down Daemon A (releasing hostd.lock) and hold its Disconnected notification.
+        ipc_a.shutdown().await;
+        host_a.shutdown().await;
+        let disconnected_a = tokio::time::timeout(Duration::from_secs(3), host_ipc_rx.recv())
+            .await
+            .expect("daemon A Disconnected timeout")
+            .expect("daemon A Disconnected notification");
+        assert!(
+            matches!(disconnected_a, HostClientNotification::Disconnected),
+            "expected Disconnected from daemon A, got {disconnected_a:?}"
+        );
+
+        // 3. Perform an offline preference save while hostd.lock is free: set TargetFps::Fps120.
+        let mut offline_emitted = Vec::new();
+        let saved = state
+            .apply_preferences_patch_and_emit(
+                PreferencesPatch {
+                    target_fps: Some(TargetFps::Fps120),
+                    ..Default::default()
+                },
+                |p| offline_emitted.push(p.clone()),
+            )
+            .await
+            .expect("offline patch succeeds after daemon A exited");
+        assert_eq!(saved.target_fps, TargetFps::Fps120);
+        assert_eq!(offline_emitted.len(), 1);
+        assert_eq!(offline_emitted[0].target_fps, TargetFps::Fps120);
+        assert_eq!(state.get_preferences().target_fps, TargetFps::Fps120);
+        assert_eq!(state.controller.get_preferences().target_fps, TargetFps::Fps120);
+
+        // 4. Now deliver the held initial Connected(A) and Disconnected(A) in order.
+        //    Connected(A) MUST be rejected as retired so Fps120 is preserved in AppState,
+        //    ControllerRuntime, and window events!
+        let mut stale_emitted = Vec::new();
+        let _ = state.apply_host_notification_with_prefs(&connected_a, |p| {
+            stale_emitted.push(p.clone());
+        });
+        assert!(
+            stale_emitted.is_empty(),
+            "held initial Connected from dead daemon A must not emit stale prefs"
+        );
+        assert!(!state.is_daemon_connected());
+        assert_eq!(state.get_preferences().target_fps, TargetFps::Fps120);
+        assert_eq!(state.controller.get_preferences().target_fps, TargetFps::Fps120);
+
+        let _ = state.apply_host_notification_with_prefs(&disconnected_a, |p| {
+            stale_emitted.push(p.clone());
+        });
+        assert!(stale_emitted.is_empty());
+        assert_eq!(state.get_preferences().target_fps, TargetFps::Fps120);
+        assert_eq!(state.controller.get_preferences().target_fps, TargetFps::Fps120);
+
+        // 5. Start a fresh live Daemon B loading the persisted preferences.json (Fps120) plus
+        //    a fresh hud_pinned=true change, trigger reconnect, and verify Connected(B) hydrates!
+        let mut prefs_b = AppPreferences::load_or_default(&prefs_path).expect("load disk prefs");
+        assert_eq!(prefs_b.target_fps, TargetFps::Fps120);
+        prefs_b.hud_pinned = true;
+        let (host_b, host_b_ev_rx) = HostDaemonRuntime::start_with_hooks(
+            dir.path().to_path_buf(),
+            prefs_b,
+            HostRuntimeHooks {
+                os_kind: OsKind::current(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                enable_discovery: false,
+                shared_link_rate_limit_bps: None,
+                clock: Arc::new(SystemClock::new()),
+                permission_checker: Arc::new(granted_permissions),
+                host_backend_factory: Arc::new(|| {
+                    Ok((
+                        Box::new(MockCapturer::new(test_displays())),
+                        Box::new(MockCursorCapturer::new()),
+                        Box::new(MockInjector::new()),
+                        Box::new(MockClipboard::new()),
+                    ))
+                }),
+            },
+        )
+        .await
+        .expect("start fresh daemon B");
+        let host_b = Arc::new(host_b);
+        let instance_b = host_b.daemon_instance_id();
+        assert_ne!(instance_a, instance_b);
+        let (ipc_b, _shutdown_b) = HostIpcServer::start(
+            dir.path().to_path_buf(),
+            Arc::clone(&host_b),
+            host_b_ev_rx,
+            None,
+        )
+        .await
+        .expect("start HostIpcServer B");
+
+        state.host_client.trigger_reconnect();
+        let connected_b = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match host_ipc_rx.recv().await {
+                    Some(n @ HostClientNotification::Connected { .. }) => return n,
+                    Some(_) => continue,
+                    None => panic!("host_ipc_rx closed unexpectedly"),
+                }
+            }
+        })
+        .await
+        .expect("daemon B Connected timeout");
+
+        let mut fresh_emitted = Vec::new();
+        let _ = state.apply_host_notification_with_prefs(&connected_b, |p| {
+            fresh_emitted.push(p.clone());
+        });
+        assert!(state.is_daemon_connected());
+        assert_eq!(fresh_emitted.len(), 1);
+        assert_eq!(fresh_emitted[0].target_fps, TargetFps::Fps120);
+        assert!(fresh_emitted[0].hud_pinned);
+        assert_eq!(state.get_preferences().target_fps, TargetFps::Fps120);
+        assert!(state.get_preferences().hud_pinned);
+        assert_eq!(state.controller.get_preferences().target_fps, TargetFps::Fps120);
+        assert!(state.controller.get_preferences().hud_pinned);
+
+        drop(host_ipc_rx);
+        state.shutdown().await;
+        ipc_b.shutdown().await;
+        host_b.shutdown().await;
     }
 }

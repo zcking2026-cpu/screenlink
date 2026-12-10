@@ -368,6 +368,8 @@ struct ClientInner {
     daemon_pid: Option<u32>,
     cached_snapshot: Option<HostDaemonSnapshot>,
     active_conn: Option<Arc<ConnectionHandle>>,
+    offline_commit_epoch: u64,
+    seen_daemon_instances: Vec<u64>,
 }
 
 /// Auto-reconnecting persistent IPC client intended for desktop GUI integration.
@@ -453,6 +455,28 @@ impl HostIpcClient {
         self.reconnect_notify.notify_one();
     }
 
+    /// Records an offline preference commit performed while the caller holds `hostd.lock`.
+    ///
+    /// Advances the internal offline epoch so any in-flight handshake that began before the
+    /// offline commit is discarded instead of publishing a stale `Connected` snapshot, closes any
+    /// lingering pre-offline connection handle, and returns all previously handshaked
+    /// `daemon_instance_id`s so queued `Connected` / `HostStateChanged` / `Resynced`
+    /// notifications from dead pre-offline daemons can be retired cleanly.
+    pub fn note_offline_commit(&self) -> Vec<u64> {
+        let (seen, active) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.offline_commit_epoch = guard.offline_commit_epoch.saturating_add(1);
+            guard.connected = false;
+            guard.daemon_pid = None;
+            guard.cached_snapshot = None;
+            (guard.seen_daemon_instances.clone(), guard.active_conn.take())
+        };
+        if let Some(conn) = active {
+            conn.mark_closed();
+        }
+        seen
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.reconnect_notify.notify_one();
@@ -500,6 +524,11 @@ async fn run_persistent_client(
             break;
         }
 
+        let connect_start_epoch = inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .offline_commit_epoch;
+
         let connect_res = tokio::select! {
             biased;
             res = shutdown_rx.changed() => {
@@ -513,12 +542,31 @@ async fn run_persistent_client(
 
         match connect_res {
             Ok((mut conn, snapshot, daemon_pid, binary_version)) => {
-                {
+                let superseded_by_offline_commit = {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.connected = true;
-                    guard.daemon_pid = Some(daemon_pid);
-                    guard.cached_snapshot = Some(snapshot.clone());
-                    guard.active_conn = Some(conn.rpc_handle());
+                    if guard.offline_commit_epoch != connect_start_epoch {
+                        true
+                    } else {
+                        if snapshot.daemon_instance_id != 0
+                            && !guard
+                                .seen_daemon_instances
+                                .contains(&snapshot.daemon_instance_id)
+                        {
+                            if guard.seen_daemon_instances.len() >= 256 {
+                                guard.seen_daemon_instances.remove(0);
+                            }
+                            guard.seen_daemon_instances.push(snapshot.daemon_instance_id);
+                        }
+                        guard.connected = true;
+                        guard.daemon_pid = Some(daemon_pid);
+                        guard.cached_snapshot = Some(snapshot.clone());
+                        guard.active_conn = Some(conn.rpc_handle());
+                        false
+                    }
+                };
+                if superseded_by_offline_commit {
+                    conn.close();
+                    continue;
                 }
 
                 if !send_notification(
