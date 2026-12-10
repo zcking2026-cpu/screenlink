@@ -1,12 +1,21 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use sl_core::AppPreferences;
+use sl_capture::{evaluate_permission_report, MockCapturer, MockCursorCapturer};
+use sl_clipboard::MockClipboard;
+use sl_core::{AppPreferences, HostDaemonRuntime, HostRuntimeHooks, SystemClock};
 use sl_host_ipc::paths::{acquire_hostd_lock, ipc_metadata_path};
+use sl_host_ipc::{
+    read_ipc_metadata, write_ipc_metadata_atomic, HostIpcServer, IpcEndpoint, IpcMetadata,
+};
 use sl_identity::{TrustedPeerRecord, TrustedPeerStore};
-use sl_protocol::{DeviceId, OsKind};
+use sl_input::MockInjector;
+use sl_protocol::{DeviceId, DisplayInfo, OsKind, PermissionReport};
 use tempfile::tempdir;
 
 fn hostd_bin() -> &'static str {
@@ -439,6 +448,7 @@ fn hostd_help_version_stopped_status_and_invalid_args() {
     let help_text = String::from_utf8_lossy(&help_out.stdout);
     assert!(help_text.contains("screenlink-hostd"));
     assert!(help_text.contains("set-accepting"));
+    assert!(help_text.contains("recheck-permissions"));
 
     let mut ver_cmd = hostd_cmd();
     ver_cmd.arg("--version");
@@ -559,6 +569,412 @@ fn hostd_service_start_restart_stop_do_not_hang_redirected_stdout() {
         !ipc_metadata_path(dir.path()).exists(),
         "hostd-ipc.json must be cleaned up after service stop"
     );
+}
+
+fn default_displays() -> Vec<DisplayInfo> {
+    vec![DisplayInfo {
+        id: 0,
+        name: "Primary".to_string(),
+        width_px: 256,
+        height_px: 192,
+        logical_width: 256,
+        logical_height: 192,
+        scale_factor: 1.0,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        refresh_hz: Some(60),
+    }]
+}
+
+async fn run_cmd_async(cmd: Command, timeout: Duration) -> Output {
+    tokio::task::spawn_blocking(move || run_with_timeout(cmd, timeout))
+        .await
+        .expect("join blocking screenlink-hostd command")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostd_status_and_service_status_propagate_ipc_errors_and_held_lock() {
+    // 1. Confirmed absent daemon (empty dir): both `status --json` and `service status --json`
+    //    exit 0 with `daemon_running: false`.
+    let empty_dir = tempdir().expect("tempdir empty");
+
+    let mut status_empty = hostd_cmd();
+    status_empty
+        .arg("status")
+        .arg("--config-dir")
+        .arg(empty_dir.path())
+        .arg("--json");
+    let status_empty_out = run_cmd_async(status_empty, Duration::from_secs(5)).await;
+    assert!(
+        status_empty_out.status.success(),
+        "status --json on empty dir should exit 0: stderr={}",
+        String::from_utf8_lossy(&status_empty_out.stderr)
+    );
+    let status_empty_json: Value =
+        serde_json::from_slice(&status_empty_out.stdout).expect("valid status JSON");
+    assert_eq!(status_empty_json["daemon_running"], Value::Bool(false));
+    assert!(status_empty_json["pid"].is_null());
+
+    let mut svc_empty = hostd_cmd();
+    svc_empty
+        .arg("service")
+        .arg("status")
+        .arg("--config-dir")
+        .arg(empty_dir.path())
+        .arg("--json");
+    let svc_empty_out = run_cmd_async(svc_empty, Duration::from_secs(5)).await;
+    assert!(
+        svc_empty_out.status.success(),
+        "service status --json on empty dir should exit 0: stderr={}",
+        String::from_utf8_lossy(&svc_empty_out.stderr)
+    );
+    let svc_empty_json: Value =
+        serde_json::from_slice(&svc_empty_out.stdout).expect("valid service status JSON");
+    assert_eq!(svc_empty_json["daemon_running"], Value::Bool(false));
+    assert!(svc_empty_json["daemon_pid"].is_null());
+
+    // 2. Incompatible protocol_version in hostd-ipc.json -> both commands fail non-zero with
+    //    protocol mismatch error.
+    let mismatch_dir = tempdir().expect("tempdir mismatch");
+    let mismatch_meta = IpcMetadata {
+        protocol_version: 999,
+        pid: std::process::id(),
+        started_at_unix_ms: 1_700_000_000_000,
+        endpoint: IpcEndpoint::Tcp("127.0.0.1:1".to_string()),
+        auth_token: "test-token".to_string(),
+        device_id: DeviceId::from_bytes([0x11; 32]),
+        binary_version: "0.1.0".to_string(),
+    };
+    write_ipc_metadata_atomic(&ipc_metadata_path(mismatch_dir.path()), &mismatch_meta)
+        .expect("write protocol mismatch metadata");
+
+    let mut status_mismatch = hostd_cmd();
+    status_mismatch
+        .arg("status")
+        .arg("--config-dir")
+        .arg(mismatch_dir.path());
+    let status_mismatch_out = run_cmd_async(status_mismatch, Duration::from_secs(5)).await;
+    assert!(
+        !status_mismatch_out.status.success(),
+        "status must exit non-zero on IPC protocol mismatch"
+    );
+    let status_mismatch_err = String::from_utf8_lossy(&status_mismatch_out.stderr).to_ascii_lowercase();
+    assert!(
+        status_mismatch_err.contains("protocol version mismatch"),
+        "expected protocol version mismatch in status stderr, got: {status_mismatch_err}"
+    );
+
+    let mut svc_mismatch = hostd_cmd();
+    svc_mismatch
+        .arg("service")
+        .arg("status")
+        .arg("--config-dir")
+        .arg(mismatch_dir.path());
+    let svc_mismatch_out = run_cmd_async(svc_mismatch, Duration::from_secs(5)).await;
+    assert!(
+        !svc_mismatch_out.status.success(),
+        "service status must exit non-zero on IPC protocol mismatch"
+    );
+    let svc_mismatch_err = String::from_utf8_lossy(&svc_mismatch_out.stderr).to_ascii_lowercase();
+    assert!(
+        svc_mismatch_err.contains("protocol version mismatch"),
+        "expected protocol version mismatch in service status stderr, got: {svc_mismatch_err}"
+    );
+
+    // 3. Real HostIpcServer with overwritten wrong auth_token -> both commands fail non-zero with
+    //    authentication failure error.
+    let auth_dir = tempdir().expect("tempdir auth");
+    let auth_prefs = AppPreferences::for_test(auth_dir.path());
+    let (runtime, ev_rx) = HostDaemonRuntime::start_with_hooks(
+        auth_dir.path().to_path_buf(),
+        auth_prefs,
+        HostRuntimeHooks {
+            os_kind: OsKind::current(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(|| PermissionReport {
+                screen_recording_granted: true,
+                accessibility_granted: true,
+                wayland_host_blocked: false,
+                guidance: None,
+            }),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start mock HostDaemonRuntime for auth test");
+    let runtime = Arc::new(runtime);
+    let (server, _shutdown_rx) = HostIpcServer::start(
+        auth_dir.path().to_path_buf(),
+        Arc::clone(&runtime),
+        ev_rx,
+        None,
+    )
+    .await
+    .expect("start HostIpcServer for auth test");
+
+    let meta_path = ipc_metadata_path(auth_dir.path());
+    let mut bad_auth_meta = read_ipc_metadata(&meta_path).expect("read live ipc metadata");
+    bad_auth_meta.auth_token = format!("{}-wrong", bad_auth_meta.auth_token);
+    write_ipc_metadata_atomic(&meta_path, &bad_auth_meta)
+        .expect("overwrite hostd-ipc.json with wrong auth token");
+
+    let mut status_auth = hostd_cmd();
+    status_auth
+        .arg("status")
+        .arg("--config-dir")
+        .arg(auth_dir.path());
+    let status_auth_out = run_cmd_async(status_auth, Duration::from_secs(5)).await;
+    assert!(
+        !status_auth_out.status.success(),
+        "status must exit non-zero on IPC auth failure"
+    );
+    let status_auth_err = String::from_utf8_lossy(&status_auth_out.stderr).to_ascii_lowercase();
+    assert!(
+        status_auth_err.contains("authentication failed"),
+        "expected authentication failure in status stderr, got: {status_auth_err}"
+    );
+
+    let mut svc_auth = hostd_cmd();
+    svc_auth
+        .arg("service")
+        .arg("status")
+        .arg("--config-dir")
+        .arg(auth_dir.path());
+    let svc_auth_out = run_cmd_async(svc_auth, Duration::from_secs(5)).await;
+    assert!(
+        !svc_auth_out.status.success(),
+        "service status must exit non-zero on IPC auth failure"
+    );
+    let svc_auth_err = String::from_utf8_lossy(&svc_auth_out.stderr).to_ascii_lowercase();
+    assert!(
+        svc_auth_err.contains("authentication failed"),
+        "expected authentication failure in service status stderr, got: {svc_auth_err}"
+    );
+
+    server.shutdown().await;
+    runtime.shutdown().await;
+
+    // 4. Held hostd.lock without reachable IPC -> both commands fail non-zero mentioning
+    //    hostd.lock / unreachable IPC.
+    let lock_dir = tempdir().expect("tempdir lock");
+    let lock = acquire_hostd_lock(lock_dir.path()).expect("acquire hostd.lock");
+    assert!(
+        !ipc_metadata_path(lock_dir.path()).exists(),
+        "hostd-ipc.json must be absent for held-lock test"
+    );
+
+    let mut status_lock = hostd_cmd();
+    status_lock
+        .arg("status")
+        .arg("--config-dir")
+        .arg(lock_dir.path());
+    let status_lock_out = run_cmd_async(status_lock, Duration::from_secs(5)).await;
+    assert!(
+        !status_lock_out.status.success(),
+        "status must exit non-zero when hostd.lock is held and IPC is unreachable"
+    );
+    let status_lock_err = String::from_utf8_lossy(&status_lock_out.stderr).to_ascii_lowercase();
+    assert!(
+        status_lock_err.contains("hostd.lock") && status_lock_err.contains("unreachable"),
+        "expected hostd.lock + unreachable IPC error in status stderr, got: {status_lock_err}"
+    );
+
+    let mut svc_lock = hostd_cmd();
+    svc_lock
+        .arg("service")
+        .arg("status")
+        .arg("--config-dir")
+        .arg(lock_dir.path());
+    let svc_lock_out = run_cmd_async(svc_lock, Duration::from_secs(5)).await;
+    assert!(
+        !svc_lock_out.status.success(),
+        "service status must exit non-zero when hostd.lock is held and IPC is unreachable"
+    );
+    let svc_lock_err = String::from_utf8_lossy(&svc_lock_out.stderr).to_ascii_lowercase();
+    assert!(
+        svc_lock_err.contains("hostd.lock")
+            || (svc_lock_err.contains("lock")
+                && (svc_lock_err.contains("unreachable") || svc_lock_err.contains("ipc"))),
+        "expected hostd.lock / unreachable IPC error in service status stderr, got: {svc_lock_err}"
+    );
+
+    drop(lock);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostd_recheck_permissions_hot_starts_host_in_place_via_cli() {
+    // Rechecking permissions when no daemon is running fails with a clear message.
+    let stopped_dir = tempdir().expect("tempdir stopped");
+    let mut stopped_cmd = hostd_cmd();
+    stopped_cmd
+        .arg("recheck-permissions")
+        .arg("--config-dir")
+        .arg(stopped_dir.path());
+    let stopped_out = run_cmd_async(stopped_cmd, Duration::from_secs(5)).await;
+    assert!(
+        !stopped_out.status.success(),
+        "recheck-permissions must fail when daemon is not running"
+    );
+    assert!(
+        String::from_utf8_lossy(&stopped_out.stderr)
+            .to_ascii_lowercase()
+            .contains("not running"),
+        "expected clear not-running error, got: {}",
+        String::from_utf8_lossy(&stopped_out.stderr)
+    );
+
+    // Start a permission-gated HostDaemonRuntime + HostIpcServer with mock backends.
+    let dir = tempdir().expect("tempdir gated");
+    let granted = Arc::new(AtomicBool::new(false));
+    let granted_cb = Arc::clone(&granted);
+    let (runtime, ev_rx) = HostDaemonRuntime::start_with_hooks(
+        dir.path().to_path_buf(),
+        AppPreferences::for_test(dir.path()),
+        HostRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(move || {
+                let ok = granted_cb.load(Ordering::SeqCst);
+                evaluate_permission_report(OsKind::MacOS, ok, ok, None)
+            }),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start permission-gated HostDaemonRuntime");
+    let runtime = Arc::new(runtime);
+    let (server, _shutdown_rx) =
+        HostIpcServer::start(dir.path().to_path_buf(), Arc::clone(&runtime), ev_rx, None)
+            .await
+            .expect("start HostIpcServer");
+
+    // 1. Before granting permissions: daemon is running, host_active=false, quic_port=0.
+    let mut status_before_cmd = hostd_cmd();
+    status_before_cmd
+        .arg("status")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let status_before_out = run_cmd_async(status_before_cmd, Duration::from_secs(5)).await;
+    assert!(
+        status_before_out.status.success(),
+        "status --json before recheck failed: {}",
+        String::from_utf8_lossy(&status_before_out.stderr)
+    );
+    let status_before: Value =
+        serde_json::from_slice(&status_before_out.stdout).expect("valid status JSON before");
+    assert_eq!(status_before["daemon_running"], Value::Bool(true));
+    assert_eq!(status_before["host_active"], Value::Bool(false));
+    assert_eq!(status_before["quic_port"].as_u64(), Some(0));
+    assert_eq!(
+        status_before["permissions"]["screen_recording_granted"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        status_before["permissions"]["accessibility_granted"],
+        Value::Bool(false)
+    );
+    let pid_before = status_before["pid"].as_u64().expect("daemon pid before");
+
+    // 2. Grant permissions and trigger live in-place recovery via `recheck-permissions --json`.
+    granted.store(true, Ordering::SeqCst);
+
+    let mut recheck_json_cmd = hostd_cmd();
+    recheck_json_cmd
+        .arg("recheck-permissions")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let recheck_json_out = run_cmd_async(recheck_json_cmd, Duration::from_secs(5)).await;
+    assert!(
+        recheck_json_out.status.success(),
+        "recheck-permissions --json failed: {}",
+        String::from_utf8_lossy(&recheck_json_out.stderr)
+    );
+    let report_json: Value =
+        serde_json::from_slice(&recheck_json_out.stdout).expect("valid permissions JSON");
+    assert_eq!(report_json["screen_recording_granted"], Value::Bool(true));
+    assert_eq!(report_json["accessibility_granted"], Value::Bool(true));
+    assert_eq!(report_json["wayland_host_blocked"], Value::Bool(false));
+    assert!(report_json["guidance"].is_null());
+
+    // Also verify human-readable output format.
+    let mut recheck_human_cmd = hostd_cmd();
+    recheck_human_cmd
+        .arg("recheck-permissions")
+        .arg("--config-dir")
+        .arg(dir.path());
+    let recheck_human_out = run_cmd_async(recheck_human_cmd, Duration::from_secs(5)).await;
+    assert!(
+        recheck_human_out.status.success(),
+        "recheck-permissions human output failed: {}",
+        String::from_utf8_lossy(&recheck_human_out.stderr)
+    );
+    let recheck_stdout = String::from_utf8_lossy(&recheck_human_out.stdout);
+    assert!(
+        recheck_stdout.contains("Screen Recording: granted")
+            && recheck_stdout.contains("Accessibility: granted"),
+        "unexpected human-readable recheck-permissions stdout: {recheck_stdout}"
+    );
+
+    // 3. Re-check status: SAME pid, now host_active=true and quic_port > 0!
+    let mut status_after_cmd = hostd_cmd();
+    status_after_cmd
+        .arg("status")
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("--json");
+    let status_after_out = run_cmd_async(status_after_cmd, Duration::from_secs(5)).await;
+    assert!(
+        status_after_out.status.success(),
+        "status --json after recheck failed: {}",
+        String::from_utf8_lossy(&status_after_out.stderr)
+    );
+    let status_after: Value =
+        serde_json::from_slice(&status_after_out.stdout).expect("valid status JSON after");
+    assert_eq!(status_after["daemon_running"], Value::Bool(true));
+    assert_eq!(
+        status_after["pid"].as_u64(),
+        Some(pid_before),
+        "recheck-permissions must recover in-place without changing daemon pid"
+    );
+    assert_eq!(status_after["host_active"], Value::Bool(true));
+    assert!(
+        status_after["quic_port"].as_u64().is_some_and(|p| p > 0),
+        "expected bound quic_port > 0 after permission recovery, got: {status_after}"
+    );
+    assert_eq!(
+        status_after["permissions"]["screen_recording_granted"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        status_after["permissions"]["accessibility_granted"],
+        Value::Bool(true)
+    );
+
+    server.shutdown().await;
+    runtime.shutdown().await;
 }
 
 

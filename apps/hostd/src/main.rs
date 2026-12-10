@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use sl_core::{
@@ -164,6 +165,7 @@ async fn dispatch_cli(cli: CliArgs) -> Result<(), DynError> {
         Command::Trust(cmd) => run_trust(config_dir, cmd, cli.json).await,
         Command::Approve(cmd) => run_approve(config_dir, cmd, cli.json).await,
         Command::SetAccepting { accepting } => run_set_accepting(config_dir, accepting, cli.json).await,
+        Command::RecheckPermissions => run_recheck_permissions(config_dir, cli.json).await,
         Command::Stop => run_stop(config_dir, cli.json).await,
         Command::Help | Command::Version => Ok(()),
     }
@@ -301,12 +303,8 @@ async fn wait_for_shutdown_signal(shutdown_rx: &mut watch::Receiver<bool>) {
 }
 
 async fn run_status(config_dir: PathBuf, json: bool) -> Result<(), DynError> {
-    let service_status = ServiceManager::new(config_dir.clone(), current_exe_opt())
-        .status()
-        .await;
-
     let live = match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        Duration::from_secs(2),
         HostIpcConnection::connect(&config_dir, IpcClientKind::Cli, false),
     )
     .await
@@ -315,8 +313,27 @@ async fn run_status(config_dir: PathBuf, json: bool) -> Result<(), DynError> {
             conn.close();
             Some((snapshot, pid, binary_version))
         }
-        Ok(Err(_)) | Err(_) => None,
+        Ok(Err(HostIpcError::NotRunning)) => {
+            if sl_host_ipc::is_hostd_lock_held(&config_dir)? {
+                return Err(format!(
+                    "host daemon lock is held at {}, but local IPC is unreachable (daemon may be starting, shutting down, or unhealthy)",
+                    sl_host_ipc::hostd_lock_path(&config_dir).display()
+                )
+                .into());
+            }
+            None
+        }
+        Ok(Err(err)) => {
+            return Err(format!("failed to query host daemon over local IPC: {err}").into());
+        }
+        Err(_elapsed) => {
+            return Err("timed out connecting to host daemon over local IPC".into());
+        }
     };
+
+    let service_status = ServiceManager::new(config_dir.clone(), current_exe_opt())
+        .status()
+        .await;
 
     let output = match live {
         Some((snapshot, pid, binary_version)) => HostdStatusOutput {
@@ -463,7 +480,7 @@ async fn run_service(
         ServiceAction::Start => manager.start().await?,
         ServiceAction::Stop => manager.stop().await?,
         ServiceAction::Restart => manager.restart().await?,
-        ServiceAction::Status => manager.status().await,
+        ServiceAction::Status => manager.status_checked().await?,
     };
 
     if json {
@@ -727,6 +744,58 @@ async fn run_set_accepting(
             "Accepting incoming connections: {}.",
             if accepting { "on" } else { "off" }
         );
+    }
+    Ok(())
+}
+
+async fn run_recheck_permissions(config_dir: PathBuf, json: bool) -> Result<(), DynError> {
+    let (conn, ..) = match HostIpcConnection::connect(&config_dir, IpcClientKind::Cli, false).await
+    {
+        Ok(tuple) => tuple,
+        Err(HostIpcError::NotRunning) => {
+            return Err(
+                "host daemon is not running; start it first before rechecking permissions".into(),
+            );
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let reply = conn.request(IpcRequest::RecheckPermissions).await;
+    conn.close();
+
+    let report = match reply? {
+        IpcResponsePayload::Permissions(report) => report,
+        other => {
+            return Err(
+                format!("unexpected IPC response for recheck-permissions: {other:?}").into(),
+            );
+        }
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Screen Recording: {}",
+            if report.screen_recording_granted {
+                "granted"
+            } else {
+                "missing"
+            }
+        );
+        println!(
+            "Accessibility: {}",
+            if report.accessibility_granted {
+                "granted"
+            } else {
+                "missing"
+            }
+        );
+        if report.wayland_host_blocked {
+            println!("Wayland host capture: blocked (use an X11 session to host)");
+        }
+        if let Some(ref guidance) = report.guidance {
+            println!("Guidance: {guidance}");
+        }
     }
     Ok(())
 }

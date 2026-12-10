@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::client::HostIpcConnection;
-use crate::paths::{default_config_dir, hostd_lock_path, ipc_metadata_path, paths_equal};
+use crate::paths::{
+    absolutize_config_dir, default_config_dir, hostd_lock_path, ipc_metadata_path,
+    is_hostd_lock_held, paths_equal,
+};
 use crate::protocol::{read_ipc_metadata, IpcClientKind, IpcRequest};
 use crate::HostIpcError;
 
@@ -50,7 +53,7 @@ pub struct ServiceManager {
 impl ServiceManager {
     pub fn new(config_dir: PathBuf, hostd_binary: Option<PathBuf>) -> Self {
         Self {
-            config_dir,
+            config_dir: absolutize_config_dir(&config_dir),
             hostd_binary,
         }
     }
@@ -65,6 +68,15 @@ impl ServiceManager {
 
     pub async fn status(&self) -> ServiceStatus {
         let (daemon_running, daemon_pid) = self.probe_daemon().await;
+        self.build_status(daemon_running, daemon_pid).await
+    }
+
+    pub async fn status_checked(&self) -> Result<ServiceStatus, HostIpcError> {
+        let daemon_pid = self.probe_daemon_checked().await?;
+        Ok(self.build_status(daemon_pid.is_some(), daemon_pid).await)
+    }
+
+    async fn build_status(&self, daemon_running: bool, daemon_pid: Option<u32>) -> ServiceStatus {
         let expected_binary_path = self.hostd_binary.clone();
 
         let (mechanism, autostart_installed, registered_binary_path) =
@@ -131,6 +143,28 @@ impl ServiceManager {
         Ok(bin)
     }
 
+    async fn probe_daemon_checked(&self) -> Result<Option<u32>, HostIpcError> {
+        let connect_fut = HostIpcConnection::connect(&self.config_dir, IpcClientKind::Cli, false);
+        match tokio::time::timeout(DAEMON_PROBE_TIMEOUT, connect_fut).await {
+            Ok(Ok((conn, _snapshot, daemon_pid, _version))) => {
+                conn.close();
+                Ok(Some(daemon_pid))
+            }
+            Ok(Err(HostIpcError::NotRunning)) => {
+                if is_hostd_lock_held(&self.config_dir)? {
+                    Err(HostIpcError::Service(format!(
+                        "host daemon lock is held at {}, but local IPC is unreachable (daemon may be starting, shutting down, or unhealthy)",
+                        hostd_lock_path(&self.config_dir).display()
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_elapsed) => Err(HostIpcError::Timeout),
+        }
+    }
+
     async fn probe_daemon(&self) -> (bool, Option<u32>) {
         let connect_fut = HostIpcConnection::connect(&self.config_dir, IpcClientKind::Cli, false);
         match tokio::time::timeout(DAEMON_PROBE_TIMEOUT, connect_fut).await {
@@ -159,34 +193,12 @@ impl ServiceManager {
     }
 
     fn is_hostd_lock_released(&self) -> bool {
-        let lock_path = hostd_lock_path(&self.config_dir);
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        match is_hostd_lock_held(&self.config_dir) {
+            Ok(held) => !held,
             Err(err) => {
                 warn!(
                     %err,
-                    path = %lock_path.display(),
-                    "failed to open hostd.lock while probing daemon shutdown"
-                );
-                return false;
-            }
-        };
-
-        match file.try_lock() {
-            Ok(()) => {
-                let _ = file.unlock();
-                true
-            }
-            Err(std::fs::TryLockError::WouldBlock) => false,
-            Err(std::fs::TryLockError::Error(err)) => {
-                warn!(
-                    %err,
-                    path = %lock_path.display(),
+                    path = %hostd_lock_path(&self.config_dir).display(),
                     "failed to probe hostd.lock while waiting for daemon shutdown"
                 );
                 false
@@ -2454,6 +2466,270 @@ mod tests {
 
         let default_mgr = ServiceManager::new(default_config_dir(), None);
         assert_eq!(default_mgr.effective_custom_config_dir(), None);
+    }
+
+    #[test]
+    fn service_manager_absolutizes_relative_config_dir_for_autostart_entries() {
+        let relative = PathBuf::from("relative-screenlink-cfg");
+        let expected_abs = absolutize_config_dir(&relative);
+        assert!(expected_abs.is_absolute());
+
+        let mgr = ServiceManager::new(relative, None);
+        assert!(mgr.config_dir().is_absolute());
+        assert_eq!(mgr.config_dir(), expected_abs.as_path());
+
+        let custom_dir = mgr
+            .effective_custom_config_dir()
+            .expect("relative custom config dir must differ from default_config_dir");
+        assert!(custom_dir.is_absolute());
+        assert_eq!(custom_dir, expected_abs.as_path());
+
+        // LaunchAgent plist embeds the absolutized --config-dir.
+        let mac_bin = Path::new("/Applications/ScreenLink/screenlink-hostd");
+        let mac_log = Path::new("/tmp/hostd.log");
+        let plist = render_macos_launch_agent_plist(mac_bin, Some(custom_dir), mac_log);
+        let parsed_mac_dir =
+            parse_macos_plist_config_dir(&plist).expect("parse LaunchAgent --config-dir");
+        assert!(parsed_mac_dir.is_absolute());
+        assert_eq!(parsed_mac_dir, expected_abs);
+
+        // Linux systemd unit embeds the absolutized --config-dir.
+        let linux_bin = Path::new("/usr/local/bin/screenlink-hostd");
+        let unit = render_linux_systemd_unit(linux_bin, Some(custom_dir));
+        let parsed_linux_dir =
+            parse_linux_systemd_config_dir(&unit).expect("parse systemd --config-dir");
+        assert!(parsed_linux_dir.is_absolute());
+        assert_eq!(parsed_linux_dir, expected_abs);
+
+        // Linux XDG .desktop entry embeds the absolutized --config-dir.
+        let desktop = render_linux_xdg_autostart_desktop(linux_bin, Some(custom_dir));
+        let expected_xdg_arg = escape_desktop_string(&format!(
+            "--config-dir {}",
+            quote_xdg_exec_arg(&custom_dir.to_string_lossy())
+        ));
+        assert!(
+            desktop.contains(&expected_xdg_arg),
+            "XDG desktop entry must embed absolute --config-dir: {desktop}"
+        );
+
+        // Windows HKCU\...\Run entry embeds the absolutized --config-dir.
+        let win_bin = Path::new(r"C:\Program Files\ScreenLink\screenlink-hostd.exe");
+        let run_cmd = format_windows_run_command(win_bin, Some(custom_dir));
+        let expected_win_arg = format!(
+            "--config-dir {}",
+            quote_windows_arg(&custom_dir.to_string_lossy())
+        );
+        assert!(
+            run_cmd.contains(&expected_win_arg),
+            "Windows Run command must embed absolute --config-dir: {run_cmd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_manager_status_checked_distinguishes_stopped_from_probe_errors() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+
+        use sl_capture::{MockCapturer, MockCursorCapturer};
+        use sl_clipboard::MockClipboard;
+        use sl_core::{AppPreferences, HostDaemonRuntime, HostRuntimeHooks, SystemClock};
+        use sl_input::MockInjector;
+        use sl_protocol::{DeviceId, DisplayInfo, OsKind, PermissionReport};
+
+        use crate::protocol::{
+            write_ipc_metadata_atomic, IpcEndpoint, IpcMetadata, IPC_PROTOCOL_VERSION,
+        };
+        use crate::HostIpcServer;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = ServiceManager::new(dir.path().to_path_buf(), None);
+
+        // 1. Truly stopped (no IPC metadata, no held lock) -> Ok(daemon_running == false).
+        let stopped = mgr
+            .status_checked()
+            .await
+            .expect("stopped daemon should return Ok");
+        assert!(!stopped.daemon_running);
+        assert_eq!(stopped.daemon_pid, None);
+
+        // 2. Held hostd.lock while IPC is absent -> Err(HostIpcError::Service(_)).
+        let lock = crate::paths::acquire_hostd_lock(dir.path()).expect("acquire hostd.lock");
+        let err = mgr
+            .status_checked()
+            .await
+            .expect_err("held lock without IPC must fail status_checked");
+        assert!(
+            matches!(err, HostIpcError::Service(ref msg) if msg.contains("host daemon lock is held")),
+            "expected Service error for held lock without IPC, got {err:?}"
+        );
+        // Best-effort status() remains non-failing for GUI callers.
+        let best_effort = mgr.status().await;
+        assert!(!best_effort.daemon_running);
+        assert_eq!(best_effort.daemon_pid, None);
+        drop(lock);
+
+        // 3. Wrong protocol_version in hostd-ipc.json -> Err(HostIpcError::ProtocolMismatch).
+        let wrong_proto_meta = IpcMetadata {
+            protocol_version: IPC_PROTOCOL_VERSION + 99,
+            pid: std::process::id(),
+            started_at_unix_ms: 1,
+            endpoint: IpcEndpoint::Tcp("127.0.0.1:1".to_string()),
+            auth_token: "a".repeat(64),
+            device_id: DeviceId::from_bytes([0x11; 32]),
+            binary_version: "0.1.0".to_string(),
+        };
+        write_ipc_metadata_atomic(&ipc_metadata_path(dir.path()), &wrong_proto_meta)
+            .expect("write mismatched protocol metadata");
+        let err = mgr
+            .status_checked()
+            .await
+            .expect_err("wrong protocol version must fail status_checked");
+        assert!(
+            matches!(
+                err,
+                HostIpcError::ProtocolMismatch { expected, actual }
+                    if expected == IPC_PROTOCOL_VERSION && actual == IPC_PROTOCOL_VERSION + 99
+            ),
+            "expected ProtocolMismatch, got {err:?}"
+        );
+        assert!(!mgr.status().await.daemon_running);
+        let _ = std::fs::remove_file(ipc_metadata_path(dir.path()));
+
+        // 4. Live HostIpcServer -> Ok(daemon_running == true), then wrong token -> Err(AuthFailed).
+        let prefs = AppPreferences::for_test(dir.path());
+        let (runtime, ev_rx) = HostDaemonRuntime::start_with_hooks(
+            dir.path().to_path_buf(),
+            prefs,
+            HostRuntimeHooks {
+                os_kind: OsKind::current(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                enable_discovery: false,
+                shared_link_rate_limit_bps: None,
+                clock: Arc::new(SystemClock::new()),
+                permission_checker: Arc::new(|| PermissionReport {
+                    screen_recording_granted: true,
+                    accessibility_granted: true,
+                    wayland_host_blocked: false,
+                    guidance: None,
+                }),
+                host_backend_factory: Arc::new(|| {
+                    Ok((
+                        Box::new(MockCapturer::new(vec![DisplayInfo {
+                            id: 0,
+                            name: "Primary".to_string(),
+                            width_px: 256,
+                            height_px: 192,
+                            logical_width: 256,
+                            logical_height: 192,
+                            scale_factor: 1.0,
+                            x: 0,
+                            y: 0,
+                            is_primary: true,
+                            refresh_hz: Some(60),
+                        }])),
+                        Box::new(MockCursorCapturer::new()),
+                        Box::new(MockInjector::new()),
+                        Box::new(MockClipboard::new()),
+                    ))
+                }),
+            },
+        )
+        .await
+        .expect("start HostDaemonRuntime");
+        let runtime = Arc::new(runtime);
+
+        let (server, _shutdown_rx) =
+            HostIpcServer::start(dir.path().to_path_buf(), Arc::clone(&runtime), ev_rx, None)
+                .await
+                .expect("start HostIpcServer");
+
+        let running = mgr
+            .status_checked()
+            .await
+            .expect("live daemon should return Ok");
+        assert!(running.daemon_running);
+        assert_eq!(running.daemon_pid, Some(std::process::id()));
+
+        let original_meta = server.metadata().clone();
+        let mut wrong_token_meta = original_meta.clone();
+        wrong_token_meta.auth_token = "0".repeat(original_meta.auth_token.len());
+        write_ipc_metadata_atomic(&ipc_metadata_path(dir.path()), &wrong_token_meta)
+            .expect("write wrong token metadata");
+
+        let err = mgr
+            .status_checked()
+            .await
+            .expect_err("wrong auth token must fail status_checked");
+        assert!(
+            matches!(err, HostIpcError::AuthFailed(_)),
+            "expected AuthFailed, got {err:?}"
+        );
+        assert!(!mgr.status().await.daemon_running);
+
+        // Restore metadata so shutdown cleans up metadata and socket cleanly.
+        write_ipc_metadata_atomic(&ipc_metadata_path(dir.path()), &original_meta)
+            .expect("restore original metadata");
+        server.shutdown().await;
+        runtime.shutdown().await;
+
+        // 5. Held hostd.lock with stale unreachable endpoint -> Err(HostIpcError::Service(_)).
+        #[cfg(unix)]
+        struct UnixPathCleanup(PathBuf);
+        #[cfg(unix)]
+        impl Drop for UnixPathCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                if let Some(parent) = self
+                    .0
+                    .parent()
+                    .filter(|p| p.to_string_lossy().starts_with("/tmp/sl-"))
+                {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        let (stale_endpoint, _stale_sock_cleanup) = {
+            let sock_path = crate::paths::resolve_unix_socket_path(dir.path()).expect("sock path");
+            let listener =
+                std::os::unix::net::UnixListener::bind(&sock_path).expect("bind dead uds");
+            drop(listener);
+            (IpcEndpoint::Unix(sock_path.clone()), UnixPathCleanup(sock_path))
+        };
+        #[cfg(not(unix))]
+        let stale_endpoint = IpcEndpoint::Tcp("127.0.0.1:0".to_string());
+
+        let stale_meta = IpcMetadata {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            pid: 999_999,
+            started_at_unix_ms: 1,
+            endpoint: stale_endpoint,
+            auth_token: "b".repeat(64),
+            device_id: DeviceId::from_bytes([0x22; 32]),
+            binary_version: "0.1.0".to_string(),
+        };
+        write_ipc_metadata_atomic(&ipc_metadata_path(dir.path()), &stale_meta)
+            .expect("write stale metadata");
+
+        let lock = crate::paths::acquire_hostd_lock(dir.path()).expect("acquire hostd.lock");
+        let err = mgr
+            .status_checked()
+            .await
+            .expect_err("held lock with unreachable IPC must fail status_checked");
+        assert!(
+            matches!(err, HostIpcError::Service(ref msg) if msg.contains("host daemon lock is held")),
+            "expected Service error for held lock with unreachable IPC, got {err:?}"
+        );
+        drop(lock);
+
+        // Once the lock is released, stale unreachable metadata is treated as stopped.
+        let after_unlock = mgr
+            .status_checked()
+            .await
+            .expect("stale metadata without held lock should report stopped");
+        assert!(!after_unlock.daemon_running);
+        assert_eq!(after_unlock.daemon_pid, None);
     }
 
     #[cfg(windows)]

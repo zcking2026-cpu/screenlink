@@ -147,7 +147,7 @@ cargo build --locked --release -p screenlink-hostd
 ./scripts/package-macos-hostd.sh
 ```
 
-产物位于 `target/release/bundle/macos/ScreenLinkHost.app`（`LSUIElement=true`，`CFBundleIdentifier=com.screenlink.hostd`，同样支持通过 `SIGN_IDENTITY` 签名）。
+产物位于 `target/release/bundle/macos/ScreenLinkHost.app`（`LSUIElement=true`，`CFBundleIdentifier=com.screenlink.hostd`，同样支持通过 `SIGN_IDENTITY` 签名）。在系统设置中补授「屏幕与系统音频录制」与「辅助功能」权限后，可执行 `screenlink-hostd recheck-permissions [--json]` 在线复检并立即热启动被控监听，无需重启守护进程。
 
 #### Linux
 
@@ -182,6 +182,9 @@ screenlink-hostd service uninstall
 
 # 查看守护进程运行状态、端口、权限与活跃会话
 screenlink-hostd status --json
+
+# 授予系统权限后在线复检并热启动被控监听（无需重启守护进程）
+screenlink-hostd recheck-permissions [--json]
 
 # 开关「允许被控」状态或直接停止守护进程
 screenlink-hostd set-accepting on

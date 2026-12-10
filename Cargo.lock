@@ -3382,9 +3382,12 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sl-capture",
+ "sl-clipboard",
  "sl-core",
  "sl-host-ipc",
  "sl-identity",
+ "sl-input",
  "sl-protocol",
  "tempfile",
  "tokio",

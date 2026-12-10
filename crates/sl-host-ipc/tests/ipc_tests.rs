@@ -1023,3 +1023,132 @@ async fn shutdown_daemon_rpc_fires_even_when_client_disconnects_immediately() {
     runtime.shutdown().await;
     server.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolve_unix_socket_path_absolutizes_relative_dir_and_applies_sun_len_fallback() {
+    use sl_host_ipc::{absolutize_config_dir, resolve_unix_socket_path};
+
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let cwd = std::env::current_dir().expect("current_dir");
+    let base = tempfile::Builder::new()
+        .prefix(".sl-rel-")
+        .tempdir_in(&cwd)
+        .expect("create tempdir in cwd");
+    let base_rel = PathBuf::from(base.path().file_name().expect("tempdir file_name"));
+    assert!(!base_rel.is_absolute());
+
+    // 1. Resolving a relative config dir always produces an absolute Unix socket path.
+    let short_sock =
+        resolve_unix_socket_path(&base_rel).expect("resolve relative unix socket path");
+    assert!(
+        short_sock.is_absolute(),
+        "resolved Unix socket path must be absolute, got {}",
+        short_sock.display()
+    );
+    let _short_cleanup = short_sock
+        .to_string_lossy()
+        .starts_with("/tmp/sl-")
+        .then(|| TempDirCleanup(short_sock.parent().unwrap().to_path_buf()));
+
+    // 2. Build a relative path whose relative `<rel>/run/hostd.sock` fits within 92 bytes,
+    //    but whose absolutized `<cwd>/<rel>/run/hostd.sock` exceeds 92 bytes so it MUST
+    //    fall back to `/tmp/sl-.../hostd.sock`.
+    let mut fallback_rel = base_rel.clone();
+    let abs_base_sock_len = absolutize_config_dir(&fallback_rel)
+        .join("run")
+        .join("hostd.sock")
+        .as_os_str()
+        .as_encoded_bytes()
+        .len();
+    if abs_base_sock_len <= 92 {
+        let needed = 93 - abs_base_sock_len;
+        let seg_len = needed.saturating_sub(1).max(1);
+        fallback_rel = fallback_rel.join("d".repeat(seg_len));
+    }
+
+    assert!(!fallback_rel.is_absolute());
+    let rel_sock_len = fallback_rel
+        .join("run")
+        .join("hostd.sock")
+        .as_os_str()
+        .as_encoded_bytes()
+        .len();
+    assert!(
+        rel_sock_len <= 92,
+        "test precondition failed: relative socket path should be <= 92 bytes, got {rel_sock_len}"
+    );
+    let abs_fallback_dir = absolutize_config_dir(&fallback_rel);
+    let abs_sock_len = abs_fallback_dir
+        .join("run")
+        .join("hostd.sock")
+        .as_os_str()
+        .as_encoded_bytes()
+        .len();
+    assert!(
+        abs_sock_len > 92,
+        "test precondition failed: absolutized socket path should exceed 92 bytes, got {abs_sock_len}"
+    );
+
+    let fallback_sock = resolve_unix_socket_path(&fallback_rel)
+        .expect("resolve relative unix socket path exceeding sun_path when absolutized");
+    let _fallback_cleanup = TempDirCleanup(
+        fallback_sock
+            .parent()
+            .expect("fallback socket parent")
+            .to_path_buf(),
+    );
+
+    assert!(
+        fallback_sock.is_absolute(),
+        "fallback Unix socket path must be absolute, got {}",
+        fallback_sock.display()
+    );
+    let fallback_str = fallback_sock.to_string_lossy();
+    assert!(
+        fallback_str.starts_with("/tmp/sl-"),
+        "expected /tmp/sl-... fallback for relative path exceeding 92 bytes once absolutized, got {fallback_str}"
+    );
+    assert!(
+        fallback_str.ends_with("/hostd.sock"),
+        "expected /hostd.sock suffix, got {fallback_str}"
+    );
+    assert!(
+        fallback_sock.as_os_str().as_encoded_bytes().len() < 96,
+        "fallback socket path must be < 96 bytes, got {}",
+        fallback_sock.as_os_str().as_encoded_bytes().len()
+    );
+
+    // 3. Passing the relative config dir directly to HostIpcServer::start publishes the
+    //    absolute fallback endpoint in hostd-ipc.json.
+    let (runtime, ev_rx) = start_test_host_runtime(&abs_fallback_dir).await;
+    let (server, _shutdown_rx) =
+        HostIpcServer::start(fallback_rel.clone(), Arc::clone(&runtime), ev_rx, None)
+            .await
+            .expect("start HostIpcServer with relative config dir");
+    match &server.metadata().endpoint {
+        IpcEndpoint::Unix(published) => {
+            assert!(published.is_absolute());
+            assert_eq!(published, &fallback_sock);
+        }
+        other => panic!("expected Unix endpoint on unix, got {other:?}"),
+    }
+
+    let (conn, _, _, _) = HostIpcConnection::connect(&fallback_rel, IpcClientKind::Cli, false)
+        .await
+        .expect("connect using relative config dir");
+    assert!(matches!(
+        conn.request(IpcRequest::GetSnapshot).await.unwrap(),
+        IpcResponsePayload::Snapshot(_)
+    ));
+
+    drop(conn);
+    server.shutdown().await;
+    runtime.shutdown().await;
+}

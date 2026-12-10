@@ -24,4 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_Foundation"] }
 
 [dev-dependencies]
+sl-capture = { path = "../../crates/sl-capture" }
+sl-clipboard = { path = "../../crates/sl-clipboard" }
+sl-input = { path = "../../crates/sl-input" }
 tempfile.workspace = true

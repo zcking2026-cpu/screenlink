@@ -19,6 +19,7 @@ pub enum Command {
     Trust(TrustCommand),
     Approve(ApproveCommand),
     SetAccepting { accepting: bool },
+    RecheckPermissions,
     Stop,
     Help,
     Version,
@@ -322,6 +323,18 @@ where
                     Err(format!("unexpected argument for 'set-accepting': '{extra}'"))
                 }
 
+                ["recheck-permissions"] => {
+                    reject_approve_flags(trust, replace)?;
+                    Ok(CliArgs {
+                        config_dir,
+                        json,
+                        command: Command::RecheckPermissions,
+                    })
+                }
+                ["recheck-permissions", extra, ..] => Err(format!(
+                    "unexpected argument for 'recheck-permissions': '{extra}'"
+                )),
+
                 ["stop"] => {
                     reject_approve_flags(trust, replace)?;
                     Ok(CliArgs {
@@ -391,6 +404,7 @@ USAGE:
     screenlink-hostd approve allow <request_id> [--trust] [--replace] [--config-dir <dir>]
     screenlink-hostd approve reject <request_id> [--config-dir <dir>]
     screenlink-hostd set-accepting <on|off> [--config-dir <dir>]
+    screenlink-hostd recheck-permissions [--config-dir <dir>] [--json]
     screenlink-hostd stop [--config-dir <dir>]
     screenlink-hostd --help | -h
     screenlink-hostd --version | -V
@@ -588,6 +602,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_recheck_permissions_with_flexible_flags() {
+        assert_eq!(
+            parse_args(["recheck-permissions"]).unwrap(),
+            CliArgs {
+                config_dir: None,
+                json: false,
+                command: Command::RecheckPermissions,
+            }
+        );
+
+        let expected = CliArgs {
+            config_dir: Some(PathBuf::from("/tmp/sl")),
+            json: true,
+            command: Command::RecheckPermissions,
+        };
+        assert_eq!(
+            parse_args(["recheck-permissions", "--json", "--config-dir", "/tmp/sl"]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_args(["--config-dir=/tmp/sl", "--json", "recheck-permissions"]).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn rejects_invalid_arguments_with_clear_errors() {
         assert!(parse_args(["unknown-cmd"]).unwrap_err().contains("unknown command"));
         assert!(parse_args(["--unknown-flag"]).unwrap_err().contains("unknown option"));
@@ -606,6 +646,18 @@ mod tests {
         assert!(parse_args(["approve", "reject", "1", "--trust"]).unwrap_err().contains("--trust"));
         assert!(parse_args(["set-accepting"]).unwrap_err().contains("set-accepting"));
         assert!(parse_args(["set-accepting", "maybe"]).unwrap_err().contains("invalid state"));
+        assert!(parse_args(["recheck-permissions", "extra"])
+            .unwrap_err()
+            .contains("unexpected argument for 'recheck-permissions': 'extra'"));
+        assert!(parse_args(["recheck-permissions", "--trust"])
+            .unwrap_err()
+            .contains("--trust"));
+        assert!(parse_args(["recheck-permissions", "--replace"])
+            .unwrap_err()
+            .contains("--replace"));
+        assert!(parse_args(["recheck-permissions", "--smoke-check"])
+            .unwrap_err()
+            .contains("--smoke-check"));
         assert!(parse_args(["stop", "extra"]).unwrap_err().contains("unexpected argument"));
     }
 }

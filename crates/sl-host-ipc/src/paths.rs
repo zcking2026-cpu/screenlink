@@ -65,21 +65,43 @@ pub fn default_config_dir() -> PathBuf {
     }
 }
 
-/// Resolves the active configuration directory with precedence:
-/// explicit `override_dir` > non-empty `SCREENLINK_CONFIG_DIR` > [`default_config_dir()`].
-pub fn resolve_config_dir(override_dir: Option<&Path>) -> PathBuf {
+/// Resolves a relative configuration directory path against the current working directory.
+///
+/// Already-absolute paths are returned unchanged.
+pub fn absolutize_config_dir(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    })
+}
+
+fn resolve_config_dir_with_env(override_dir: Option<&Path>, env_dir: Option<&str>) -> PathBuf {
     if let Some(dir) = override_dir {
         if !dir.as_os_str().is_empty() {
-            return dir.to_path_buf();
+            return absolutize_config_dir(dir);
         }
     }
-    if let Ok(env_dir) = std::env::var("SCREENLINK_CONFIG_DIR") {
+    if let Some(env_dir) = env_dir {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return absolutize_config_dir(Path::new(trimmed));
         }
     }
     default_config_dir()
+}
+
+/// Resolves the active configuration directory with precedence:
+/// explicit `override_dir` > non-empty `SCREENLINK_CONFIG_DIR` > [`default_config_dir()`].
+///
+/// Relative explicit overrides and `SCREENLINK_CONFIG_DIR` values are resolved against the
+/// invoking process's current working directory via [`absolutize_config_dir`].
+pub fn resolve_config_dir(override_dir: Option<&Path>) -> PathBuf {
+    let env_dir = std::env::var("SCREENLINK_CONFIG_DIR").ok();
+    resolve_config_dir_with_env(override_dir, env_dir.as_deref())
 }
 
 pub fn ipc_metadata_path(config_dir: &Path) -> PathBuf {
@@ -146,10 +168,11 @@ pub fn choose_unix_socket_path_for_test(config_dir: &Path, uid: u32) -> PathBuf 
 
 #[cfg(unix)]
 pub fn resolve_unix_socket_path(config_dir: &Path) -> Result<PathBuf, HostIpcError> {
-    std::fs::create_dir_all(config_dir)?;
+    let abs_config_dir = absolutize_config_dir(config_dir);
+    std::fs::create_dir_all(&abs_config_dir)?;
     // SAFETY: `libc::geteuid()` is a thread-safe POSIX syscall with no preconditions.
     let euid = unsafe { libc::geteuid() };
-    let sock_path = choose_unix_socket_path_for_test(config_dir, euid);
+    let sock_path = choose_unix_socket_path_for_test(&abs_config_dir, euid);
     let parent = sock_path.parent().ok_or_else(|| {
         HostIpcError::InvalidPath(format!(
             "Unix socket path has no parent directory: {}",
@@ -261,6 +284,28 @@ pub fn acquire_hostd_lock(config_dir: &Path) -> Result<File, HostIpcError> {
     }
 }
 
+/// Probes whether `<config_dir>/hostd.lock` is currently exclusively held.
+///
+/// Opens the lock file without creating it, returning `Ok(false)` when it does not exist or is
+/// unlocked, `Ok(true)` when another handle holds the lock, and `Err` on unexpected I/O errors.
+pub fn is_hostd_lock_held(config_dir: &Path) -> Result<bool, HostIpcError> {
+    let lock_path = hostd_lock_path(config_dir);
+    let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(HostIpcError::Io(err)),
+    };
+
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(HostIpcError::Io(err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,8 +321,74 @@ mod tests {
 
     #[test]
     fn resolve_config_dir_prefers_explicit_override() {
+        let cwd = std::env::current_dir().expect("current_dir");
         let custom = PathBuf::from("custom-screenlink-config");
-        assert_eq!(resolve_config_dir(Some(&custom)), custom);
+        let resolved = resolve_config_dir(Some(&custom));
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, cwd.join(&custom));
+    }
+
+    #[test]
+    fn absolutize_config_dir_resolves_relative_and_preserves_absolute() {
+        let cwd = std::env::current_dir().expect("current_dir");
+
+        let rel = PathBuf::from("relative-screenlink-config");
+        let abs = absolutize_config_dir(&rel);
+        assert!(abs.is_absolute());
+        assert_eq!(abs, cwd.join(&rel));
+
+        let dotted = Path::new(".").join("nested").join("screenlink-config");
+        let abs_dotted = absolutize_config_dir(&dotted);
+        assert!(abs_dotted.is_absolute());
+        assert_eq!(abs_dotted, cwd.join("nested").join("screenlink-config"));
+
+        let already_abs = cwd.join("already-absolute-config");
+        assert_eq!(absolutize_config_dir(&already_abs), already_abs);
+    }
+
+    #[test]
+    fn resolve_config_dir_absolutizes_relative_env_override() {
+        let cwd = std::env::current_dir().expect("current_dir");
+
+        let from_env = resolve_config_dir_with_env(None, Some("  relative-env-config  "));
+        assert!(from_env.is_absolute());
+        assert_eq!(from_env, cwd.join("relative-env-config"));
+
+        let empty_override =
+            resolve_config_dir_with_env(Some(Path::new("")), Some("relative-env-config"));
+        assert_eq!(empty_override, cwd.join("relative-env-config"));
+
+        let explicit_wins = resolve_config_dir_with_env(
+            Some(Path::new("explicit-rel-config")),
+            Some("relative-env-config"),
+        );
+        assert_eq!(explicit_wins, cwd.join("explicit-rel-config"));
+    }
+
+    #[test]
+    fn is_hostd_lock_held_reports_missing_held_and_released_states() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = hostd_lock_path(dir.path());
+
+        assert!(
+            !is_hostd_lock_held(dir.path()).expect("missing lock should return Ok(false)")
+        );
+        assert!(
+            !lock_path.exists(),
+            "is_hostd_lock_held must not create hostd.lock when absent"
+        );
+
+        let lock = acquire_hostd_lock(dir.path()).expect("acquire hostd.lock");
+        assert!(lock_path.exists());
+        assert!(
+            is_hostd_lock_held(dir.path()).expect("held lock should return Ok(true)")
+        );
+
+        drop(lock);
+        assert!(lock_path.exists());
+        assert!(
+            !is_hostd_lock_held(dir.path()).expect("released lock should return Ok(false)")
+        );
     }
 
     #[test]

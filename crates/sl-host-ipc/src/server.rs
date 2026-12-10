@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::paths::ipc_metadata_path;
+use crate::paths::{absolutize_config_dir, ipc_metadata_path};
 use crate::protocol::{
     constant_time_eq, read_ipc_frame, read_ipc_metadata, write_ipc_frame,
     write_ipc_metadata_atomic, HostIpcEvent, IpcClientFrame, IpcClientKind, IpcEndpoint,
@@ -188,6 +188,7 @@ impl HostIpcServer {
         event_rx: mpsc::Receiver<CoreEvent>,
         approval_wakeup: Option<ApprovalWakeupHook>,
     ) -> Result<(Self, watch::Receiver<bool>), HostIpcError> {
+        let config_dir = absolutize_config_dir(&config_dir);
         std::fs::create_dir_all(&config_dir)?;
 
         let auth_token = hex::encode(rand::random::<[u8; 32]>());

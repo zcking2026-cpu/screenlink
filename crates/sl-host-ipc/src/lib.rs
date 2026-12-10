@@ -8,9 +8,9 @@ pub use client::{
     HostClientNotification, HostIpcClient, HostIpcConnection, HostIpcStreamItem,
 };
 pub use paths::{
-    acquire_hostd_lock, choose_unix_socket_path_for_test, default_config_dir,
-    find_companion_binary, hostd_lock_path, ipc_metadata_path, paths_equal, resolve_config_dir,
-    APP_IDENTIFIER,
+    absolutize_config_dir, acquire_hostd_lock, choose_unix_socket_path_for_test,
+    default_config_dir, find_companion_binary, hostd_lock_path, ipc_metadata_path,
+    is_hostd_lock_held, paths_equal, resolve_config_dir, APP_IDENTIFIER,
 };
 #[cfg(unix)]
 pub use paths::resolve_unix_socket_path;
