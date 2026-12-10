@@ -431,12 +431,20 @@ function MainAppWindow() {
       setHostServiceError(null);
       try {
         const prevConnected = prevDaemonConnectedRef.current;
+        const actionStartPrefsEpoch = prefsEpochRef.current;
         const next = await action();
         daemonStateEpochRef.current += 1;
         prevDaemonConnectedRef.current = next.daemon_connected;
-        applyHostServiceStatus(next);
+        // Update service metadata & connection state while preserving authoritative preferences
+        // delivered by the ordered event path (`PREFERENCES_CHANGED_TOPIC` / `HOST_DAEMON_STATE_TOPIC`).
+        applyHostServiceStatus(next, { preservePrefs: true });
         await Promise.all([refreshLocalAndPerms(), refreshTrusted(), refreshDiscovered()]);
-        if (next.daemon_connected && prevConnected !== true && next.preferences === null) {
+        if (
+          next.daemon_connected &&
+          prevConnected !== true &&
+          next.preferences === null &&
+          prefsEpochRef.current === actionStartPrefsEpoch
+        ) {
           const fetchPrefsEpoch = prefsEpochRef.current;
           await tauriApi
             .getPreferences()

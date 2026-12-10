@@ -399,6 +399,20 @@ impl AppState {
         }
     }
 
+    /// Retires any previously connected daemon instance under `prefs_publish_lock` after a
+    /// successful offline write (held under `hostd.lock`), ensuring cached reads immediately
+    /// return the offline commit and any still-buffered notifications from the dead daemon
+    /// instance cannot overwrite it before `Disconnected` arrives.
+    fn retire_previous_daemon_for_offline_commit(&self) {
+        let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.daemon_connected = false;
+        cache.daemon_pid = None;
+        cache.snapshot = None;
+        if cache.active_daemon_instance_id.is_some() {
+            cache.applied_daemon_prefs_revision = u64::MAX;
+        }
+    }
+
     pub async fn update_preferences_and_emit(
         &self,
         mut prefs: AppPreferences,
@@ -453,6 +467,7 @@ impl AppState {
                 self.controller
                     .update_local_preferences(prefs.clone(), true)
                     .map_err(|e| e.to_string())?;
+                self.retire_previous_daemon_for_offline_commit();
                 emit_prefs(&prefs);
                 Ok(prefs)
             }
@@ -565,6 +580,7 @@ impl AppState {
                 self.controller
                     .update_local_preferences(next.clone(), true)
                     .map_err(|e| e.to_string())?;
+                self.retire_previous_daemon_for_offline_commit();
                 emit_prefs(&next);
                 Ok(next)
             }
@@ -947,8 +963,10 @@ impl AppState {
 
                     let same_or_uninit =
                         prev_instance.is_none() || prev_instance == Some(incoming_instance);
+                    let retired_by_offline_commit =
+                        prev_instance == Some(incoming_instance) && prev_rev == u64::MAX;
 
-                    if !same_or_uninit {
+                    if !same_or_uninit || retired_by_offline_commit {
                         (false, None, false)
                     } else if incoming_rev >= prev_rev {
                         cache.daemon_connected = true;
@@ -3296,6 +3314,111 @@ mod tests {
             |p| emitted.push(p.clone()),
         );
         assert_eq!(emitted.len(), 3);
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_offline_commit_retires_buffered_old_daemon_snapshots_and_allows_fresh_daemon_hydration() {
+        let dir = tempdir().expect("create tempdir");
+        let prefs_path = dir.path().join("preferences.json");
+        let mut p1 = AppPreferences::for_test(dir.path());
+        p1.theme = "system".to_string();
+        p1.save(&prefs_path).expect("save initial prefs");
+
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), p1.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let local_device = controller.local_device_info();
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        let instance_a = 1001_u64;
+        let instance_b = 2002_u64;
+        let mut emitted = Vec::new();
+
+        // 1. Daemon instance A connects at rev 1 (theme="system").
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Connected {
+                daemon_pid: 1111,
+                binary_version: "0.1.0".to_string(),
+                snapshot: Box::new(make_versioned_snapshot(&local_device, instance_a, 1, p1.clone())),
+            },
+            |p| emitted.push(p.clone()),
+        );
+        assert!(state.is_daemon_connected());
+        assert_eq!(state.get_preferences().theme, "system");
+        assert_eq!(emitted.len(), 1);
+
+        // 2. Daemon A exits (hostd.lock is free), but before `Disconnected` is processed, a
+        //    desktop offline preference patch runs and commits theme="dark" to disk.
+        let mut offline_emitted = Vec::new();
+        let saved = state
+            .apply_preferences_patch_and_emit(
+                PreferencesPatch {
+                    theme: Some("dark".to_string()),
+                    ..Default::default()
+                },
+                |p| offline_emitted.push(p.clone()),
+            )
+            .await
+            .expect("offline patch succeeds while hostd.lock is free");
+        assert_eq!(saved.theme, "dark");
+        assert_eq!(offline_emitted.len(), 1);
+        assert_eq!(offline_emitted[0].theme, "dark");
+        assert!(!state.is_daemon_connected());
+        assert_eq!(state.get_preferences().theme, "dark");
+        assert_eq!(state.controller.get_preferences().theme, "dark");
+
+        // 3. A still-buffered HostStateChanged from dead daemon instance A (rev 2, theme="light")
+        //    arrives ahead of Disconnected -> MUST be rejected so the offline commit is preserved.
+        let mut buffered_old = p1.clone();
+        buffered_old.theme = "light".to_string();
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Event(HostIpcEvent::HostStateChanged(Box::new(
+                make_versioned_snapshot(&local_device, instance_a, 2, buffered_old),
+            ))),
+            |p| emitted.push(p.clone()),
+        );
+        assert_eq!(emitted.len(), 1, "buffered dead-daemon snapshot must not emit");
+        assert!(!state.is_daemon_connected());
+        assert_eq!(state.get_preferences().theme, "dark");
+        assert_eq!(state.controller.get_preferences().theme, "dark");
+
+        // 4. Disconnected arrives for dead daemon A -> offline commit remains intact.
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Disconnected,
+            |p| emitted.push(p.clone()),
+        );
+        assert_eq!(state.get_preferences().theme, "dark");
+
+        // 5. Fresh daemon instance B starts (rev 1, having loaded disk prefs plus new hud_pinned) ->
+        //    Connected MUST hydrate normally.
+        let mut fresh_b = AppPreferences::load_or_default(&prefs_path).expect("reload disk prefs");
+        assert_eq!(fresh_b.theme, "dark");
+        fresh_b.hud_pinned = true;
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Connected {
+                daemon_pid: 2222,
+                binary_version: "0.1.0".to_string(),
+                snapshot: Box::new(make_versioned_snapshot(&local_device, instance_b, 1, fresh_b.clone())),
+            },
+            |p| emitted.push(p.clone()),
+        );
+        assert!(state.is_daemon_connected());
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[1], fresh_b);
+        assert_eq!(state.get_preferences(), fresh_b);
+        assert_eq!(state.controller.get_preferences(), fresh_b);
 
         state.shutdown().await;
     }

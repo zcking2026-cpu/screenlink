@@ -2666,4 +2666,97 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(findButtonByText(container, "逻辑 1x")?.getAttribute("data-active")).toBe("false");
     expect(findButtonByText(container, "原生")?.getAttribute("data-active")).toBe("false");
   });
+
+  it("f008_delayed_service_action_reply_preserves_newer_preferences_event", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const initialPrefs: AppPreferences = {
+      ...basePrefs,
+      target_fps: "Fps60",
+      theme: "system",
+    };
+    const runningStatus: HostServiceStatusDto = {
+      daemon_connected: true,
+      daemon_pid: 1234,
+      autostart_installed: true,
+      path_mismatch: false,
+      hostd_binary_found: true,
+      hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+      registered_binary_path: "/usr/local/bin/screenlink-hostd",
+      service_mechanism: "MacOsLaunchAgent",
+      pending_approvals: [],
+      active_incoming: null,
+      preferences: initialPrefs,
+    };
+
+    let resolveRestart!: (status: HostServiceStatusDto) => void;
+    const deferredRestart = new Promise<HostServiceStatusDto>((resolve) => {
+      resolveRestart = resolve;
+    });
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_host_service_status":
+          return runningStatus;
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return initialPrefs;
+        case "restart_host_service":
+          return deferredRestart;
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    await clickElement(findButtonByText(container, "偏好设置")!);
+    await flushAsync();
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("true");
+    expect(container.textContent).toContain("PID 1234");
+
+    // Trigger restart_host_service (held in flight).
+    const restartBtn = findButtonByText(container, "重启服务");
+    expect(restartBtn).not.toBeNull();
+    await clickElement(restartBtn!);
+    await flushAsync();
+
+    // A newer authoritative PREFERENCES_CHANGED_TOPIC arrives before the restart RPC reply resolves.
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...initialPrefs,
+        target_fps: "Fps120",
+        theme: "dark",
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+
+    // Resolve the delayed restart_host_service reply carrying stale Fps60/system preferences and new PID 4321.
+    await act(async () => {
+      resolveRestart({
+        ...runningStatus,
+        daemon_pid: 4321,
+        preferences: initialPrefs,
+      });
+    });
+    await flushAsync();
+
+    // Service metadata must update to PID 4321 while newer event preferences (120 FPS, dark) are preserved!
+    expect(container.textContent).toContain("PID 4321");
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+  });
 });
