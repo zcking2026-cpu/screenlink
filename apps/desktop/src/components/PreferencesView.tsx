@@ -21,6 +21,35 @@ import {
   TrashIcon,
 } from "./Icons";
 
+function arePrefFieldValuesEqual<K extends keyof AppPreferences>(
+  key: K,
+  a: AppPreferences[K],
+  b: AppPreferences[K]
+): boolean {
+  if (key === "allowed_roots") {
+    const arrA = a as string[];
+    const arrB = b as string[];
+    return arrA.length === arrB.length && arrA.every((item, idx) => item === arrB[idx]);
+  }
+  return a === b;
+}
+
+function reconcileSavedPreferences(
+  base: AppPreferences,
+  patch: PreferencesPatch,
+  saved: AppPreferences,
+  currentAuthoritative: AppPreferences
+): AppPreferences {
+  const reconciled: AppPreferences = { ...currentAuthoritative };
+  for (const key of Object.keys(patch) as Array<keyof AppPreferences>) {
+    if (patch[key] === undefined) continue;
+    if (arePrefFieldValuesEqual(key, currentAuthoritative[key], base[key])) {
+      (reconciled as unknown as Record<string, unknown>)[key] = saved[key];
+    }
+  }
+  return reconciled;
+}
+
 interface PreferencesViewProps {
   prefs: AppPreferences | null;
   localInfo: LocalInfoDto | null;
@@ -63,11 +92,13 @@ export function PreferencesView({
   const [error, setError] = useState<string | null>(null);
   const savingRef = useRef(false);
   const latestPrefsRef = useRef<AppPreferences | null>(prefs ?? draft);
+  const incomingPrefsSeqRef = useRef(0);
   const dirtyDisplayNameRef = useRef(false);
   const dirtyQuicPortRef = useRef(false);
 
   useEffect(() => {
     if (!prefs) return;
+    incomingPrefsSeqRef.current += 1;
     latestPrefsRef.current = prefs;
     setDraft((prev) => {
       if (!prev) return prefs;
@@ -96,6 +127,7 @@ export function PreferencesView({
   ) => {
     if (savingRef.current) return;
     savingRef.current = true;
+    const startPrefsSeq = incomingPrefsSeqRef.current;
     const base = latestPrefsRef.current ?? draft;
     const optimisticMerged: AppPreferences = { ...base, ...patch };
     const optimisticDraft: AppPreferences = {
@@ -131,18 +163,22 @@ export function PreferencesView({
         dirtyDisplayNameRef.current = false;
         dirtyQuicPortRef.current = false;
       }
-      latestPrefsRef.current = saved;
+      const reconciled =
+        incomingPrefsSeqRef.current === startPrefsSeq
+          ? saved
+          : reconcileSavedPreferences(base, patch, saved, latestPrefsRef.current ?? saved);
+      latestPrefsRef.current = reconciled;
       setDraft((prev) => {
         const keepName = !options?.clearIdentityDirty && dirtyDisplayNameRef.current;
         const keepPort = !options?.clearIdentityDirty && dirtyQuicPortRef.current;
         return {
-          ...saved,
-          display_name: keepName && prev ? prev.display_name : saved.display_name,
-          quic_port: keepPort && prev ? prev.quic_port : saved.quic_port,
+          ...reconciled,
+          display_name: keepName && prev ? prev.display_name : reconciled.display_name,
+          quic_port: keepPort && prev ? prev.quic_port : reconciled.quic_port,
         };
       });
       if (options?.clearIdentityDirty || !dirtyQuicPortRef.current) {
-        setQuicPortText(String(saved.quic_port));
+        setQuicPortText(String(reconciled.quic_port));
       }
       setSavedToast(true);
       window.setTimeout(() => setSavedToast(false), 1400);

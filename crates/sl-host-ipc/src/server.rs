@@ -898,6 +898,16 @@ async fn dispatch_request(
             shared.broadcast_event(HostIpcEvent::HostStateChanged(Box::new(snap)));
             Ok(IpcResponsePayload::Ack)
         }
+        IpcRequest::PatchPreferences { patch } => {
+            let saved = shared
+                .runtime
+                .patch_preferences(patch)
+                .await
+                .map_err(|e| e.to_string())?;
+            let snap = shared.runtime.snapshot().await;
+            shared.broadcast_event(HostIpcEvent::HostStateChanged(Box::new(snap)));
+            Ok(IpcResponsePayload::Preferences(saved))
+        }
         IpcRequest::ShutdownDaemon => {
             // `daemon_shutdown_tx` is triggered by `handle_connection` immediately after the Ack
             // frame has been flushed to the client socket.

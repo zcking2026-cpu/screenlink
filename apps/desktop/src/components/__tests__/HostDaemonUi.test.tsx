@@ -1817,4 +1817,213 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(findButtonByText(container, "适应")).toBeNull();
     expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
   });
+
+  it("f006_remote_session_window_rolls_back_consecutive_failed_toggles_to_confirmed_state", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    stubViewerGlobals();
+
+    const pendingPatches: Array<{
+      resolve: (value: AppPreferences) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { sessionId?: string }) => {
+      switch (cmd) {
+        case "get_session_bridge_info":
+          return {
+            session_id: args?.sessionId ?? "s-f006-r3",
+            ws_url: "ws://127.0.0.1:45123",
+            ws_token: "test-token",
+            max_inflight: 4,
+          };
+        case "get_session_snapshot":
+          return makeActiveSessionSnapshot(args?.sessionId ?? "s-f006-r3");
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_preferences":
+          return {
+            ...basePrefs,
+            default_scale_mode: "fit",
+            hud_pinned: false,
+          } satisfies AppPreferences;
+        case "patch_viewer_preferences":
+          return new Promise<AppPreferences>((resolve, reject) => {
+            pendingPatches.push({ resolve, reject });
+          });
+        default:
+          return undefined;
+      }
+    });
+
+    const { container } = mount(<RemoteSessionWindow sessionId="s-f006-r3" />);
+    await flushAsync();
+
+    // 1. Scale mode: fit -> actual (pending), then actual -> fit (pending), BOTH reject -> settles to confirmed "fit".
+    const fitBtn = findButtonByText(container, "适应");
+    expect(fitBtn).not.toBeNull();
+    await clickElement(fitBtn!);
+    const actualBtn = findButtonByText(container, "1:1");
+    expect(actualBtn).not.toBeNull();
+    await clickElement(actualBtn!);
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(pendingPatches).toHaveLength(2);
+
+    await act(async () => {
+      pendingPatches[0].reject(new Error("first scale patch failed"));
+      pendingPatches[1].reject(new Error("second scale patch failed"));
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(findButtonByText(container, "1:1")).toBeNull();
+
+    // 2. Pin toggle: false -> true (pending), then true -> false (pending), BOTH reject -> settles to confirmed unpinned (false).
+    const pinBtn = container.querySelector<HTMLButtonElement>('button[title="固定顶部工具栏"]');
+    expect(pinBtn).not.toBeNull();
+    await clickElement(pinBtn!);
+    const unpinBtn = container.querySelector<HTMLButtonElement>('button[title="取消固定工具栏"]');
+    expect(unpinBtn).not.toBeNull();
+    await clickElement(unpinBtn!);
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+    expect(pendingPatches).toHaveLength(4);
+
+    await act(async () => {
+      pendingPatches[2].reject(new Error("first pin patch failed"));
+      pendingPatches[3].reject(new Error("second pin patch failed"));
+    });
+    await flushAsync();
+
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).toBeNull();
+
+    // 3. Partial commit: fit -> actual (succeeds), actual -> fit (rejects) -> settles to committed "actual" (1:1).
+    await clickElement(findButtonByText(container, "适应")!);
+    await clickElement(findButtonByText(container, "1:1")!);
+    expect(pendingPatches).toHaveLength(6);
+
+    await act(async () => {
+      pendingPatches[4].resolve({
+        ...basePrefs,
+        default_scale_mode: "actual",
+        hud_pinned: false,
+      });
+    });
+    await flushAsync();
+
+    await act(async () => {
+      pendingPatches[5].reject(new Error("second scale patch failed after first commit"));
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(findButtonByText(container, "适应")).toBeNull();
+  });
+
+  it("f008_preferences_view_reconciles_newer_prefs_arriving_during_patch_refresh", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const initialPrefs: AppPreferences = {
+      ...basePrefs,
+      display_name: "Initial-Host",
+      target_fps: "Fps60",
+    };
+
+    let deferNextLocalInfo = false;
+    let refreshLocalInfoCalled = false;
+    let resolveDeferredLocalInfo!: (value: LocalInfoDto) => void;
+    const deferredLocalInfo = new Promise<LocalInfoDto>((resolve) => {
+      resolveDeferredLocalInfo = resolve;
+    });
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { patch?: PreferencesPatch }) => {
+      switch (cmd) {
+        case "get_local_info":
+          if (deferNextLocalInfo) {
+            deferNextLocalInfo = false;
+            refreshLocalInfoCalled = true;
+            return deferredLocalInfo;
+          }
+          return { ...baseLocalInfo, display_name: "Initial-Host" };
+        case "get_permissions":
+          return okPermissions;
+        case "get_host_service_status":
+          return {
+            daemon_connected: false,
+            daemon_pid: null,
+            autostart_installed: false,
+            path_mismatch: false,
+            hostd_binary_found: true,
+            hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+            registered_binary_path: null,
+            service_mechanism: "WindowsRegistryRun",
+            pending_approvals: [],
+            active_incoming: null,
+            preferences: null,
+          } satisfies HostServiceStatusDto;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return initialPrefs;
+        case "patch_preferences":
+          return {
+            ...initialPrefs,
+            ...(args?.patch ?? {}),
+            target_fps: "Fps60",
+          } satisfies AppPreferences;
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    const prefsTab = findButtonByText(container, "偏好设置");
+    expect(prefsTab).not.toBeNull();
+    await clickElement(prefsTab!);
+    await flushAsync();
+
+    const displayNameInput = container.querySelector<HTMLInputElement>("input");
+    expect(displayNameInput).not.toBeNull();
+    expect(displayNameInput!.value).toBe("Initial-Host");
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("true");
+
+    // Edit display_name and apply while refreshLocalAndPerms -> get_local_info stays pending.
+    await setInputValue(displayNameInput!, "Renamed-Host");
+    deferNextLocalInfo = true;
+
+    const applyBtn = findButtonByText(container, "应用更改");
+    expect(applyBtn).not.toBeNull();
+    await clickElement(applyBtn!);
+    await flushAsync();
+
+    expect(refreshLocalInfoCalled).toBe(true);
+
+    // A newer PREFERENCES_CHANGED_TOPIC arrives (e.g. HUD switched target_fps to Fps120) before refresh resolves.
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...initialPrefs,
+        display_name: "Renamed-Host",
+        target_fps: "Fps120",
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+
+    // Now resolve the delayed get_local_info so persistPatch finishes with the older saved snapshot (Fps60).
+    await act(async () => {
+      resolveDeferredLocalInfo({ ...baseLocalInfo, display_name: "Renamed-Host" });
+    });
+    await flushAsync();
+
+    // Preferences form MUST keep target_fps=120 and display_name="Renamed-Host", NOT roll back to 60!
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
+    expect(displayNameInput!.value).toBe("Renamed-Host");
+  });
 });

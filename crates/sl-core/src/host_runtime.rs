@@ -18,7 +18,7 @@ use crate::events::{
     PortFallbackNotice, RawDiscoveredPeer, TrustedPeerInfo, CORE_EVENT_CHANNEL_CAPACITY,
 };
 use crate::host::HostService;
-use crate::preferences::AppPreferences;
+use crate::preferences::{AppPreferences, PreferencesPatch};
 use crate::runtime::{
     build_allowed_roots, can_run_host, default_host_backend_factory, start_active_discovery,
     start_host_with_port_fallback, HostBackendFactory, HostStartParams,
@@ -411,10 +411,13 @@ impl HostDaemonRuntime {
             .clone()
     }
 
-    pub async fn update_preferences(&self, mut prefs: AppPreferences) -> Result<(), CoreError> {
+    async fn apply_preferences_under_host_guard(
+        &self,
+        host_guard: &tokio::sync::MutexGuard<'_, Option<HostService>>,
+        mut prefs: AppPreferences,
+    ) -> Result<AppPreferences, CoreError> {
         prefs.default_scale_mode =
             crate::preferences::normalize_scale_mode(&prefs.default_scale_mode).to_string();
-        let host_guard = self.host.lock().await;
         let (prev_prefs, prev_accepting) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.prefs.clone(), st.accepting_connections)
@@ -487,12 +490,32 @@ impl HostDaemonRuntime {
             st.beacon.display_name = prefs.display_name.clone();
             st.beacon.accepting_connections = next_accepting;
             st.accepting_connections = next_accepting;
-            st.prefs = prefs;
+            st.prefs = prefs.clone();
             st.beacon.clone()
         };
         self.push_beacon_update(beacon);
-        drop(host_guard);
-        Ok(())
+        Ok(prefs)
+    }
+
+    pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), CoreError> {
+        let host_guard = self.host.lock().await;
+        self.apply_preferences_under_host_guard(&host_guard, prefs)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn patch_preferences(
+        &self,
+        patch: PreferencesPatch,
+    ) -> Result<AppPreferences, CoreError> {
+        let host_guard = self.host.lock().await;
+        let mut prefs = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.prefs.clone()
+        };
+        prefs.apply_patch(patch);
+        self.apply_preferences_under_host_guard(&host_guard, prefs)
+            .await
     }
 
     /// Return a complete point-in-time snapshot of the Host daemon state for late-attaching

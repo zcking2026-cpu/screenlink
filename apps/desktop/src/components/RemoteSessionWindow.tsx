@@ -984,6 +984,10 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   const prefsEventSeqRef = useRef<number>(0);
   const scaleModeSeqRef = useRef<number>(0);
   const hudPinnedSeqRef = useRef<number>(0);
+  const confirmedScaleModeRef = useRef<ScaleMode>("fit");
+  const confirmedHudPinnedRef = useRef<boolean>(false);
+  const confirmedScaleModeSeqRef = useRef<number>(0);
+  const confirmedHudPinnedSeqRef = useRef<number>(0);
 
   sessionStateRef.current = sessionState;
   capabilitiesRef.current = capabilities;
@@ -1808,10 +1812,14 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
     };
 
     const applyIncomingPreferences = (p: AppPreferences) => {
+      const nextScale = normalizeScaleMode(p.default_scale_mode);
+      const nextPinned = Boolean(p.hud_pinned);
       setMapCmdToCtrlPref(p.map_cmd_to_ctrl);
       setDefaultReceiveDir(p.receive_dir);
-      setScaleMode(normalizeScaleMode(p.default_scale_mode));
-      setHudPinned(Boolean(p.hud_pinned));
+      confirmedScaleModeRef.current = nextScale;
+      confirmedHudPinnedRef.current = nextPinned;
+      setScaleMode(nextScale);
+      setHudPinned(nextPinned);
     };
 
     const init = async () => {
@@ -1822,6 +1830,8 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           prefsEventSeqRef.current += 1;
           scaleModeSeqRef.current += 1;
           hudPinnedSeqRef.current += 1;
+          confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
+          confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
           applyIncomingPreferences(nextPrefs);
         }),
       ]);
@@ -1846,6 +1856,8 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       }
 
       if (prefsRes.status === "fulfilled" && prefsEventSeqRef.current === fetchPrefsSeq) {
+        confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
+        confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
         applyIncomingPreferences(prefsRes.value);
       }
 
@@ -2162,18 +2174,30 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           visible={hudVisible}
           pinned={hudPinned}
           onTogglePin={() => {
-            const prev = hudPinned;
-            const next = !prev;
+            const next = !hudPinned;
             prefsEventSeqRef.current += 1;
             const actionSeq = ++hudPinnedSeqRef.current;
             setHudPinned(next);
-            void tauriApi.patchViewerPreferences({ hudPinned: next }).catch((err) => {
-              if (disposedRef.current) return;
-              showToast(`保存视图偏好失败：${String(err)}`);
-              if (hudPinnedSeqRef.current === actionSeq) {
-                setHudPinned(prev);
-              }
-            });
+            void tauriApi
+              .patchViewerPreferences({ hudPinned: next })
+              .then((saved) => {
+                if (disposedRef.current) return;
+                const confirmed = Boolean(saved.hud_pinned);
+                if (actionSeq > confirmedHudPinnedSeqRef.current) {
+                  confirmedHudPinnedSeqRef.current = actionSeq;
+                  confirmedHudPinnedRef.current = confirmed;
+                }
+                if (hudPinnedSeqRef.current === actionSeq) {
+                  setHudPinned(confirmed);
+                }
+              })
+              .catch((err) => {
+                if (disposedRef.current) return;
+                showToast(`保存视图偏好失败：${String(err)}`);
+                if (hudPinnedSeqRef.current === actionSeq) {
+                  setHudPinned(confirmedHudPinnedRef.current);
+                }
+              });
             inputRef.current?.focusIme();
           }}
           peerName={peerLabel}
@@ -2183,18 +2207,30 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           onSwitchDisplay={(id) => void handleSwitchDisplay(id)}
           scaleMode={scaleMode}
           onToggleScaleMode={() => {
-            const prev = scaleMode;
-            const next: ScaleMode = prev === "fit" ? "actual" : "fit";
+            const next: ScaleMode = scaleMode === "fit" ? "actual" : "fit";
             prefsEventSeqRef.current += 1;
             const actionSeq = ++scaleModeSeqRef.current;
             setScaleMode(next);
-            void tauriApi.patchViewerPreferences({ defaultScaleMode: next }).catch((err) => {
-              if (disposedRef.current) return;
-              showToast(`保存视图偏好失败：${String(err)}`);
-              if (scaleModeSeqRef.current === actionSeq) {
-                setScaleMode(prev);
-              }
-            });
+            void tauriApi
+              .patchViewerPreferences({ defaultScaleMode: next })
+              .then((saved) => {
+                if (disposedRef.current) return;
+                const confirmed = normalizeScaleMode(saved.default_scale_mode);
+                if (actionSeq > confirmedScaleModeSeqRef.current) {
+                  confirmedScaleModeSeqRef.current = actionSeq;
+                  confirmedScaleModeRef.current = confirmed;
+                }
+                if (scaleModeSeqRef.current === actionSeq) {
+                  setScaleMode(confirmed);
+                }
+              })
+              .catch((err) => {
+                if (disposedRef.current) return;
+                showToast(`保存视图偏好失败：${String(err)}`);
+                if (scaleModeSeqRef.current === actionSeq) {
+                  setScaleMode(confirmedScaleModeRef.current);
+                }
+              });
             inputRef.current?.focusIme();
           }}
           qualityMode={qualityMode}

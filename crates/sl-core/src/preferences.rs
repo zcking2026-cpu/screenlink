@@ -60,6 +60,27 @@ pub struct AppPreferences {
     pub hud_pinned: bool,
 }
 
+/// Partial field-scoped preference patch so individual clients or UI controls merge only the
+/// fields they intentionally modified onto authoritative daemon/disk preferences.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreferencesPatch {
+    pub display_name: Option<String>,
+    pub quic_port: Option<u16>,
+    pub discovery_port: Option<u16>,
+    pub target_fps: Option<TargetFps>,
+    pub default_quality: Option<QualityMode>,
+    pub default_resolution: Option<ResolutionPreset>,
+    pub clipboard_enabled: Option<bool>,
+    pub map_cmd_to_ctrl: Option<bool>,
+    pub receive_dir: Option<PathBuf>,
+    pub allowed_roots: Option<Vec<PathBuf>>,
+    pub theme: Option<String>,
+    pub accepting_connections: Option<bool>,
+    pub default_scale_mode: Option<String>,
+    pub hud_pinned: Option<bool>,
+}
+
 impl Default for AppPreferences {
     fn default() -> Self {
         let home = default_home_dir();
@@ -120,6 +141,52 @@ impl AppPreferences {
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
         let bytes = serde_json::to_vec_pretty(self)?;
         atomic_write_json(path, &bytes)
+    }
+
+    /// Applies only `Some(...)` fields from `patch`, normalizing `default_scale_mode`.
+    pub fn apply_patch(&mut self, patch: PreferencesPatch) {
+        if let Some(display_name) = patch.display_name {
+            self.display_name = display_name;
+        }
+        if let Some(quic_port) = patch.quic_port {
+            self.quic_port = quic_port;
+        }
+        if let Some(discovery_port) = patch.discovery_port {
+            self.discovery_port = discovery_port;
+        }
+        if let Some(target_fps) = patch.target_fps {
+            self.target_fps = target_fps;
+        }
+        if let Some(default_quality) = patch.default_quality {
+            self.default_quality = default_quality;
+        }
+        if let Some(default_resolution) = patch.default_resolution {
+            self.default_resolution = default_resolution;
+        }
+        if let Some(clipboard_enabled) = patch.clipboard_enabled {
+            self.clipboard_enabled = clipboard_enabled;
+        }
+        if let Some(map_cmd_to_ctrl) = patch.map_cmd_to_ctrl {
+            self.map_cmd_to_ctrl = map_cmd_to_ctrl;
+        }
+        if let Some(receive_dir) = patch.receive_dir {
+            self.receive_dir = receive_dir;
+        }
+        if let Some(allowed_roots) = patch.allowed_roots {
+            self.allowed_roots = allowed_roots;
+        }
+        if let Some(theme) = patch.theme {
+            self.theme = theme;
+        }
+        if let Some(accepting_connections) = patch.accepting_connections {
+            self.accepting_connections = accepting_connections;
+        }
+        if let Some(default_scale_mode) = patch.default_scale_mode {
+            self.default_scale_mode = normalize_scale_mode(&default_scale_mode).to_string();
+        }
+        if let Some(hud_pinned) = patch.hud_pinned {
+            self.hud_pinned = hud_pinned;
+        }
     }
 }
 
@@ -302,5 +369,34 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec_pretty(&bogus_json).unwrap()).unwrap();
         let loaded_bogus = AppPreferences::load_or_default(&path).expect("load bogus scale mode");
         assert_eq!(loaded_bogus.default_scale_mode, "fit");
+    }
+
+    #[test]
+    fn apply_patch_updates_only_present_fields_and_normalizes_scale_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut prefs = AppPreferences::for_test(dir.path());
+        prefs.display_name = "Original".to_string();
+        prefs.accepting_connections = false;
+        prefs.hud_pinned = false;
+
+        let patch: PreferencesPatch = serde_json::from_value(serde_json::json!({
+            "hud_pinned": true,
+            "default_scale_mode": "ACTUAL",
+            "target_fps": "Fps120"
+        }))
+        .expect("deserialize partial patch");
+
+        prefs.apply_patch(patch);
+        assert_eq!(prefs.display_name, "Original");
+        assert!(!prefs.accepting_connections);
+        assert!(prefs.hud_pinned);
+        assert_eq!(prefs.default_scale_mode, "actual");
+        assert_eq!(prefs.target_fps, TargetFps::Fps120);
+
+        prefs.apply_patch(PreferencesPatch {
+            default_scale_mode: Some("invalid-mode".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(prefs.default_scale_mode, "fit");
     }
 }

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sl_core::{
-    AppPreferences, CoreEvent, HostApprovalDecision, HostDaemonSnapshot, RawDiscoveredPeer,
-    TrustedPeerInfo,
+    AppPreferences, CoreEvent, HostApprovalDecision, HostDaemonSnapshot, PreferencesPatch,
+    RawDiscoveredPeer, TrustedPeerInfo,
 };
 use sl_protocol::{DeviceId, PermissionReport};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -77,6 +77,9 @@ pub enum IpcRequest {
     GetPreferences,
     UpdatePreferences {
         prefs: AppPreferences,
+    },
+    PatchPreferences {
+        patch: PreferencesPatch,
     },
     ShutdownDaemon,
 }

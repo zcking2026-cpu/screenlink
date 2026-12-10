@@ -8,7 +8,7 @@ use sl_capture::{MockCapturer, MockCursorCapturer};
 use sl_clipboard::MockClipboard;
 use sl_core::{
     AppPreferences, CoreEvent, HostApprovalRequest, HostDaemonRuntime, HostRuntimeHooks,
-    SystemClock, TransferItemState, TransferProgressEvent,
+    PreferencesPatch, SystemClock, TransferItemState, TransferProgressEvent,
 };
 use sl_host_ipc::{
     acquire_hostd_lock, choose_unix_socket_path_for_test, ipc_metadata_path, read_ipc_frame,
@@ -311,6 +311,40 @@ async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
     match prefs_event {
         HostIpcStreamItem::Event(HostIpcEvent::HostStateChanged(snap)) => {
             assert_eq!(snap.preferences.display_name, "Updated-IPC-Host");
+        }
+        other => panic!("expected HostStateChanged, got {other:?}"),
+    }
+
+    let patch_resp = gui_conn
+        .request(IpcRequest::PatchPreferences {
+            patch: PreferencesPatch {
+                hud_pinned: Some(true),
+                default_scale_mode: Some("ACTUAL".into()),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("PatchPreferences RPC");
+    match patch_resp {
+        IpcResponsePayload::Preferences(saved) => {
+            assert_eq!(saved.display_name, "Updated-IPC-Host");
+            assert!(!saved.accepting_connections);
+            assert!(saved.hud_pinned);
+            assert_eq!(saved.default_scale_mode, "actual");
+        }
+        other => panic!("expected Preferences payload, got {other:?}"),
+    }
+
+    let patch_event = tokio::time::timeout(Duration::from_secs(3), gui_conn.recv_event())
+        .await
+        .expect("recv_event after PatchPreferences")
+        .expect("expected HostStateChanged after PatchPreferences");
+    match patch_event {
+        HostIpcStreamItem::Event(HostIpcEvent::HostStateChanged(snap)) => {
+            assert_eq!(snap.preferences.display_name, "Updated-IPC-Host");
+            assert!(!snap.preferences.accepting_connections);
+            assert!(snap.preferences.hud_pinned);
+            assert_eq!(snap.preferences.default_scale_mode, "actual");
         }
         other => panic!("expected HostStateChanged, got {other:?}"),
     }

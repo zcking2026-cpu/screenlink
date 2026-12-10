@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sl_core::{
-    normalize_scale_mode, AppPreferences, ControllerSession, ControllerSessionState, CoreEvent,
-    DiscoveredPeerInfo, HostApprovalDecision, HostConfirmAction, TrustedPeerInfo,
+    AppPreferences, ControllerSession, ControllerSessionState, CoreEvent, DiscoveredPeerInfo,
+    HostApprovalDecision, HostConfirmAction, TrustedPeerInfo,
 };
 use sl_protocol::{
     AvcProfileSpec, DeviceId, DirEntry, DownloadKind, HwVideoModeCap, PermissionReport,
@@ -372,13 +372,10 @@ pub async fn patch_viewer_preferences(
     hud_pinned: Option<bool>,
 ) -> Result<AppPreferences, String> {
     let saved = state
-        .patch_preferences(|prefs| {
-            if let Some(scale_mode) = default_scale_mode {
-                prefs.default_scale_mode = normalize_scale_mode(&scale_mode).to_string();
-            }
-            if let Some(pinned) = hud_pinned {
-                prefs.hud_pinned = pinned;
-            }
+        .apply_preferences_patch(PreferencesPatch {
+            default_scale_mode,
+            hud_pinned,
+            ..Default::default()
         })
         .await?;
     let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
@@ -508,8 +505,9 @@ pub async fn set_quality_mode(
         .map_err(|e| e.to_string())?;
     state.update_session_quality(&session_id, mode);
     match state
-        .patch_preferences(|prefs| {
-            prefs.default_quality = mode;
+        .apply_preferences_patch(PreferencesPatch {
+            default_quality: Some(mode),
+            ..Default::default()
         })
         .await
     {
@@ -538,8 +536,9 @@ pub async fn set_resolution_preset(
         .map_err(|e| e.to_string())?;
     state.update_session_resolution(&session_id, preset);
     match state
-        .patch_preferences(|prefs| {
-            prefs.default_resolution = preset;
+        .apply_preferences_patch(PreferencesPatch {
+            default_resolution: Some(preset),
+            ..Default::default()
         })
         .await
     {
@@ -568,8 +567,9 @@ pub async fn set_target_fps(
         .map_err(|e| e.to_string())?;
     state.update_session_target_fps(&session_id, fps);
     match state
-        .patch_preferences(|prefs| {
-            prefs.target_fps = fps;
+        .apply_preferences_patch(PreferencesPatch {
+            target_fps: Some(fps),
+            ..Default::default()
         })
         .await
     {
@@ -618,8 +618,9 @@ pub async fn set_clipboard_enabled(
         .map_err(|e| e.to_string())?;
     state.update_session_clipboard(&session_id, enabled);
     match state
-        .patch_preferences(|prefs| {
-            prefs.clipboard_enabled = enabled;
+        .apply_preferences_patch(PreferencesPatch {
+            clipboard_enabled: Some(enabled),
+            ..Default::default()
         })
         .await
     {

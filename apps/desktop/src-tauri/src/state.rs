@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-pub use sl_core::PortFallbackNotice;
+pub use sl_core::{PortFallbackNotice, PreferencesPatch};
 use sl_core::{
     ActiveIncomingSessionInfo, AppPreferences, ControllerRuntime, ControllerSession,
     ControllerSessionState, CoreError, CoreEvent, CursorShapeEvent, DiscoveredPeerInfo,
@@ -108,27 +108,6 @@ struct CachedHostState {
     daemon_pid: Option<u32>,
     snapshot: Option<HostDaemonSnapshot>,
     service_meta: Option<CachedServiceMeta>,
-}
-
-/// Partial field-scoped preference patch so individual UI controls never overwrite concurrent
-/// edits made from other windows (e.g. remote HUD toggles vs main `PreferencesView` form).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PreferencesPatch {
-    pub display_name: Option<String>,
-    pub quic_port: Option<u16>,
-    pub discovery_port: Option<u16>,
-    pub target_fps: Option<TargetFps>,
-    pub default_quality: Option<QualityMode>,
-    pub default_resolution: Option<ResolutionPreset>,
-    pub clipboard_enabled: Option<bool>,
-    pub map_cmd_to_ctrl: Option<bool>,
-    pub receive_dir: Option<PathBuf>,
-    pub allowed_roots: Option<Vec<PathBuf>>,
-    pub theme: Option<String>,
-    pub accepting_connections: Option<bool>,
-    pub default_scale_mode: Option<String>,
-    pub hud_pinned: Option<bool>,
 }
 
 /// Complete per-session UI snapshot returned by `get_session_snapshot` so newly mounted
@@ -419,70 +398,75 @@ impl AppState {
         self.update_preferences_locked(prefs).await.map(|_| ())
     }
 
-    /// Serializes a read-modify-write preference patch against `update_preferences` so rapid HUD
-    /// toggles across windows never race or clobber concurrent main-window edits.
-    pub async fn patch_preferences<F>(&self, mutate: F) -> Result<AppPreferences, String>
-    where
-        F: FnOnce(&mut AppPreferences),
-    {
-        let _guard = self.prefs_update_lock.lock().await;
-        let mut next = self.get_preferences();
-        mutate(&mut next);
-        self.update_preferences_locked(next).await
-    }
-
-    /// Applies a field-scoped [`PreferencesPatch`] under `self.prefs_update_lock`, updating ONLY
-    /// the fields that are `Some(...)` and preserving concurrent edits to all other fields.
+    /// Applies a field-scoped [`PreferencesPatch`] under `self.prefs_update_lock`, sending
+    /// `IpcRequest::PatchPreferences` to `screenlink-hostd` when online (or merging onto
+    /// authoritative on-disk preferences under `hostd.lock` when offline) so only `Some(...)`
+    /// fields are modified and concurrent external updates are never clobbered.
     pub async fn apply_preferences_patch(
         &self,
         patch: PreferencesPatch,
     ) -> Result<AppPreferences, String> {
-        self.patch_preferences(|prefs| {
-            if let Some(display_name) = patch.display_name {
-                prefs.display_name = display_name;
+        let _guard = self.prefs_update_lock.lock().await;
+
+        if self.host_client.is_connected() {
+            match self
+                .host_client
+                .request(IpcRequest::PatchPreferences {
+                    patch: patch.clone(),
+                })
+                .await
+            {
+                Ok(IpcResponsePayload::Preferences(saved)) => {
+                    return self.apply_online_preferences_update(saved);
+                }
+                Ok(_) => {
+                    return Err("unexpected IPC response for PatchPreferences".to_string());
+                }
+                Err(HostIpcError::NotRunning | HostIpcError::Disconnected) => {
+                    // Persistent client dropped concurrently; fall through to lock-guarded /
+                    // one-shot IPC fallback below so we never silently race a live daemon.
+                }
+                Err(err) => return Err(map_host_ipc_err(err)),
             }
-            if let Some(quic_port) = patch.quic_port {
-                prefs.quic_port = quic_port;
+        }
+
+        match acquire_hostd_lock(&self.config_dir) {
+            Ok(_lock) => {
+                // Hold `hostd.lock` across loading authoritative disk preferences and saving
+                // the merged result so `hostd` cannot start and load stale preferences concurrently.
+                let prefs_path = self.config_dir.join("preferences.json");
+                let mut next = if prefs_path.exists() {
+                    AppPreferences::load_or_default(&prefs_path).map_err(|e| e.to_string())?
+                } else {
+                    self.controller.get_preferences()
+                };
+                next.apply_patch(patch);
+                next.default_scale_mode =
+                    sl_core::normalize_scale_mode(&next.default_scale_mode).to_string();
+                self.controller
+                    .update_local_preferences(next.clone(), true)
+                    .map_err(|e| e.to_string())?;
+                Ok(next)
             }
-            if let Some(discovery_port) = patch.discovery_port {
-                prefs.discovery_port = discovery_port;
+            Err(HostIpcError::AlreadyRunning) => {
+                let conn = self.connect_oneshot_ipc().await?;
+                let res = conn.request(IpcRequest::PatchPreferences { patch }).await;
+                conn.close();
+                match res {
+                    Ok(IpcResponsePayload::Preferences(saved)) => {
+                        self.apply_online_preferences_update(saved)
+                    }
+                    Ok(_) => Err("unexpected IPC response for PatchPreferences".to_string()),
+                    Err(
+                        HostIpcError::NotRunning
+                        | HostIpcError::Disconnected
+                        | HostIpcError::Timeout,
+                    ) => Err(HOST_DAEMON_STARTING_ERR.to_string()),
+                    Err(err) => Err(map_host_ipc_err(err)),
+                }
             }
-            if let Some(target_fps) = patch.target_fps {
-                prefs.target_fps = target_fps;
-            }
-            if let Some(default_quality) = patch.default_quality {
-                prefs.default_quality = default_quality;
-            }
-            if let Some(default_resolution) = patch.default_resolution {
-                prefs.default_resolution = default_resolution;
-            }
-            if let Some(clipboard_enabled) = patch.clipboard_enabled {
-                prefs.clipboard_enabled = clipboard_enabled;
-            }
-            if let Some(map_cmd_to_ctrl) = patch.map_cmd_to_ctrl {
-                prefs.map_cmd_to_ctrl = map_cmd_to_ctrl;
-            }
-            if let Some(receive_dir) = patch.receive_dir {
-                prefs.receive_dir = receive_dir;
-            }
-            if let Some(allowed_roots) = patch.allowed_roots {
-                prefs.allowed_roots = allowed_roots;
-            }
-            if let Some(theme) = patch.theme {
-                prefs.theme = theme;
-            }
-            if let Some(accepting_connections) = patch.accepting_connections {
-                prefs.accepting_connections = accepting_connections;
-            }
-            if let Some(default_scale_mode) = patch.default_scale_mode {
-                prefs.default_scale_mode =
-                    sl_core::normalize_scale_mode(&default_scale_mode).to_string();
-            }
-            if let Some(hud_pinned) = patch.hud_pinned {
-                prefs.hud_pinned = hud_pinned;
-            }
-        })
-        .await
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     pub async fn list_discovered_peers_dto(&self) -> Vec<DiscoveredPeerInfo> {
@@ -2287,14 +2271,15 @@ mod tests {
 
         // Offline patch preserves unrelated fields, normalizes scale mode, and writes preferences.json.
         let saved_offline = state
-            .patch_preferences(|p| {
-                p.target_fps = TargetFps::Fps120;
-                p.default_resolution = ResolutionPreset::Native;
-                p.default_scale_mode = "ACTUAL".to_string();
-                p.hud_pinned = true;
+            .apply_preferences_patch(PreferencesPatch {
+                target_fps: Some(TargetFps::Fps120),
+                default_resolution: Some(ResolutionPreset::Native),
+                default_scale_mode: Some("ACTUAL".to_string()),
+                hud_pinned: Some(true),
+                ..Default::default()
             })
             .await
-            .expect("offline patch_preferences");
+            .expect("offline apply_preferences_patch");
         assert_eq!(saved_offline.display_name, "Keep-My-Name");
         assert_eq!(saved_offline.target_fps, TargetFps::Fps120);
         assert_eq!(saved_offline.default_resolution, ResolutionPreset::Native);
@@ -2355,14 +2340,15 @@ mod tests {
 
         // Online patch routes through hostd IPC, normalizes invalid scale_mode to "fit", and updates disk.
         let saved_online = state
-            .patch_preferences(|p| {
-                p.default_quality = QualityMode::Smooth;
-                p.clipboard_enabled = false;
-                p.default_scale_mode = "bogus".to_string();
-                p.hud_pinned = false;
+            .apply_preferences_patch(PreferencesPatch {
+                default_quality: Some(QualityMode::Smooth),
+                clipboard_enabled: Some(false),
+                default_scale_mode: Some("bogus".to_string()),
+                hud_pinned: Some(false),
+                ..Default::default()
             })
             .await
-            .expect("online patch_preferences");
+            .expect("online apply_preferences_patch");
         assert_eq!(saved_online.display_name, "Keep-My-Name");
         assert_eq!(saved_online.default_quality, QualityMode::Smooth);
         assert!(!saved_online.clipboard_enabled);
@@ -2542,6 +2528,90 @@ mod tests {
                 true,
             )
             .await;
+        state.shutdown().await;
+        ipc_server.shutdown().await;
+        host_runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_online_patch_preserves_unseen_cli_admission_change() {
+        let dir = tempdir().expect("create tempdir");
+        let prefs_path = dir.path().join("preferences.json");
+        let (host_runtime, ipc_server) = start_mock_host_daemon(dir.path()).await;
+        assert!(host_runtime.local_device_info().accepting_connections);
+        assert!(host_runtime.discovery_beacon_snapshot().accepting_connections);
+
+        let initial_prefs = AppPreferences::for_test(dir.path());
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), initial_prefs)
+                .await
+                .expect("start ControllerRuntime");
+        let (host_client, mut host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        // Consume ONLY the initial Connected notification so AppState caches accepting_connections = true.
+        let connected_notif = tokio::time::timeout(Duration::from_secs(3), host_ipc_rx.recv())
+            .await
+            .expect("connect timeout")
+            .expect("connect notification");
+        state.apply_host_notification(&connected_notif);
+        assert!(state.is_daemon_connected());
+        assert!(state.get_preferences().accepting_connections);
+        assert!(!state.get_preferences().hud_pinned);
+
+        // Do NOT drain/apply subsequent HostClientNotifications on AppState (simulating an unseen
+        // notification still queued in the desktop event loop). Connect a second CLI client and
+        // disable host admission directly on hostd.
+        let (cli_conn, _snap, _pid, _ver) =
+            HostIpcConnection::connect(dir.path(), IpcClientKind::Cli, false)
+                .await
+                .expect("connect CLI IPC client");
+        let cli_resp = cli_conn
+            .request(IpcRequest::SetAcceptingConnections { accepting: false })
+            .await
+            .expect("CLI SetAcceptingConnections");
+        assert_eq!(cli_resp, IpcResponsePayload::Ack);
+        cli_conn.close();
+
+        // AppState's local cache is still stale (accepting_connections == true).
+        assert!(
+            state.get_preferences().accepting_connections,
+            "AppState cache should still hold stale accepting_connections=true before event pump drains"
+        );
+
+        // Patching an unrelated HUD field must merge authoritatively on hostd without reopening admission.
+        let saved = state
+            .apply_preferences_patch(PreferencesPatch {
+                hud_pinned: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("apply HUD patch while desktop cache is stale");
+
+        assert!(!saved.accepting_connections);
+        assert!(saved.hud_pinned);
+
+        let cached = state.get_preferences();
+        assert!(!cached.accepting_connections);
+        assert!(cached.hud_pinned);
+        assert!(!state.local_info().device.accepting_connections);
+
+        assert!(!host_runtime.local_device_info().accepting_connections);
+        assert!(!host_runtime.discovery_beacon_snapshot().accepting_connections);
+
+        let on_disk = AppPreferences::load_or_default(&prefs_path).expect("reload preferences.json");
+        assert!(!on_disk.accepting_connections);
+        assert!(on_disk.hud_pinned);
+
+        drop(host_ipc_rx);
         state.shutdown().await;
         ipc_server.shutdown().await;
         host_runtime.shutdown().await;
