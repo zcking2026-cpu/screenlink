@@ -24,6 +24,7 @@ import {
   parseSlvfPacket,
 } from "../lib/slvfProtocol";
 import {
+  type AppPreferences,
   type AvcProfileSpec,
   type BatchSummary,
   type CaptureStatus,
@@ -604,8 +605,9 @@ export interface LiveSettingsCoordinatorDeps {
     supportedModes: HwVideoModeCap[]
   ) => Promise<void>;
   switchDisplay: (displayId: number) => Promise<void>;
-  setResolutionPreset: (preset: ResolutionPreset) => Promise<void>;
-  setTargetFps: (fps: TargetFps) => Promise<void>;
+  setResolutionPreset: (preset: ResolutionPreset) => Promise<string | null | void>;
+  setTargetFps: (fps: TargetFps) => Promise<string | null | void>;
+  onPersistenceWarning?: (warning: string) => void;
 }
 
 /**
@@ -760,7 +762,10 @@ export class SessionLiveSettingsCoordinator {
     if (afterCtx.disposed || afterCtx.terminal || reqSeq !== this.settingSeq.resolution) {
       return false;
     }
-    await this.deps.setResolutionPreset(preset);
+    const warning = await this.deps.setResolutionPreset(preset);
+    if (typeof warning === "string" && warning.trim().length > 0) {
+      this.deps.onPersistenceWarning?.(warning);
+    }
     return true;
   }
 
@@ -776,7 +781,10 @@ export class SessionLiveSettingsCoordinator {
     if (afterCtx.disposed || afterCtx.terminal || reqSeq !== this.settingSeq.fps) {
       return false;
     }
-    await this.deps.setTargetFps(fps);
+    const warning = await this.deps.setTargetFps(fps);
+    if (typeof warning === "string" && warning.trim().length > 0) {
+      this.deps.onPersistenceWarning?.(warning);
+    }
     return true;
   }
 }
@@ -897,6 +905,10 @@ function buildCursorCssValue(cursor: CursorShapeEvent): string | null {
   }
 }
 
+export function normalizeScaleMode(raw: string | undefined): ScaleMode {
+  return raw?.toLowerCase() === "actual" ? "actual" : "fit";
+}
+
 interface RemoteSessionWindowProps {
   sessionId: string;
 }
@@ -969,6 +981,9 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   const initialHwProbeStartedRef = useRef<boolean>(false);
   const hwFallbackDisabledRef = useRef<boolean>(false);
   const disposedRef = useRef<boolean>(false);
+  const prefsEventSeqRef = useRef<number>(0);
+  const scaleModeSeqRef = useRef<number>(0);
+  const hudPinnedSeqRef = useRef<number>(0);
 
   sessionStateRef.current = sessionState;
   capabilitiesRef.current = capabilities;
@@ -1284,6 +1299,9 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       switchDisplay: (displayId) => tauriApi.switchDisplay(sessionId, displayId),
       setResolutionPreset: (preset) => tauriApi.setResolutionPreset(sessionId, preset),
       setTargetFps: (fps) => tauriApi.setTargetFps(sessionId, fps),
+      onPersistenceWarning: (warning) => {
+        showToast(`已应用于当前会话，但保存默认设置失败：${warning}`);
+      },
     });
     liveSettingsCoordinatorRef.current = liveSettingsCoordinator;
 
@@ -1789,19 +1807,33 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       }
     };
 
+    const applyIncomingPreferences = (p: AppPreferences) => {
+      setMapCmdToCtrlPref(p.map_cmd_to_ctrl);
+      setDefaultReceiveDir(p.receive_dir);
+      setScaleMode(normalizeScaleMode(p.default_scale_mode));
+      setHudPinned(Boolean(p.hud_pinned));
+    };
+
     const init = async () => {
       const [coreUnlisten, prefsUnlisten] = await Promise.all([
         onCoreEvent(handleEvent),
         onPreferencesChanged((nextPrefs) => {
           if (!active) return;
-          setMapCmdToCtrlPref(nextPrefs.map_cmd_to_ctrl);
-          setDefaultReceiveDir(nextPrefs.receive_dir);
+          prefsEventSeqRef.current += 1;
+          scaleModeSeqRef.current += 1;
+          hudPinnedSeqRef.current += 1;
+          applyIncomingPreferences(nextPrefs);
         }),
       ]);
+      if (!active) {
+        coreUnlisten();
+        prefsUnlisten();
+        return;
+      }
       unlisten = coreUnlisten;
       unlistenPrefs = prefsUnlisten;
-      if (!active) return;
 
+      const fetchPrefsSeq = prefsEventSeqRef.current;
       const [snapRes, prefsRes, localRes] = await Promise.allSettled([
         tauriApi.getSessionSnapshot(sessionId),
         tauriApi.getPreferences(),
@@ -1813,11 +1845,8 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
         setLocalOs(localRes.value.os_kind);
       }
 
-      if (prefsRes.status === "fulfilled") {
-        setMapCmdToCtrlPref(prefsRes.value.map_cmd_to_ctrl);
-        setDefaultReceiveDir(prefsRes.value.receive_dir);
-        setScaleMode(prefsRes.value.default_scale_mode === "actual" ? "actual" : "fit");
-        setHudPinned(Boolean(prefsRes.value.hud_pinned));
+      if (prefsRes.status === "fulfilled" && prefsEventSeqRef.current === fetchPrefsSeq) {
+        applyIncomingPreferences(prefsRes.value);
       }
 
       if (snapRes.status === "fulfilled") {
@@ -2012,7 +2041,10 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
     setQualityMode(mode);
     inputRef.current?.focusIme();
     try {
-      await tauriApi.setQualityMode(sessionId, mode);
+      const warning = await tauriApi.setQualityMode(sessionId, mode);
+      if (warning && warning.trim().length > 0) {
+        showToast(`已应用于当前会话，但保存默认设置失败：${warning}`);
+      }
     } catch (err) {
       showToast(`切换画质失败：${String(err)}`);
     }
@@ -2045,8 +2077,12 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
     setClipboardEnabled(next);
     inputRef.current?.focusIme();
     try {
-      await tauriApi.setClipboardEnabled(sessionId, next);
-      showToast(next ? "双向剪贴板同步已开启" : "双向剪贴板同步已暂停");
+      const warning = await tauriApi.setClipboardEnabled(sessionId, next);
+      if (warning && warning.trim().length > 0) {
+        showToast(`已应用于当前会话，但保存默认设置失败：${warning}`);
+      } else {
+        showToast(next ? "双向剪贴板同步已开启" : "双向剪贴板同步已暂停");
+      }
     } catch (err) {
       setClipboardEnabled(!next);
       showToast(`设置剪贴板失败：${String(err)}`);
@@ -2126,9 +2162,18 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           visible={hudVisible}
           pinned={hudPinned}
           onTogglePin={() => {
-            const next = !hudPinned;
+            const prev = hudPinned;
+            const next = !prev;
+            prefsEventSeqRef.current += 1;
+            const actionSeq = ++hudPinnedSeqRef.current;
             setHudPinned(next);
-            void tauriApi.patchViewerPreferences({ hudPinned: next }).catch(() => {});
+            void tauriApi.patchViewerPreferences({ hudPinned: next }).catch((err) => {
+              if (disposedRef.current) return;
+              showToast(`保存视图偏好失败：${String(err)}`);
+              if (hudPinnedSeqRef.current === actionSeq) {
+                setHudPinned(prev);
+              }
+            });
             inputRef.current?.focusIme();
           }}
           peerName={peerLabel}
@@ -2138,9 +2183,18 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           onSwitchDisplay={(id) => void handleSwitchDisplay(id)}
           scaleMode={scaleMode}
           onToggleScaleMode={() => {
-            const next: ScaleMode = scaleMode === "fit" ? "actual" : "fit";
+            const prev = scaleMode;
+            const next: ScaleMode = prev === "fit" ? "actual" : "fit";
+            prefsEventSeqRef.current += 1;
+            const actionSeq = ++scaleModeSeqRef.current;
             setScaleMode(next);
-            void tauriApi.patchViewerPreferences({ defaultScaleMode: next }).catch(() => {});
+            void tauriApi.patchViewerPreferences({ defaultScaleMode: next }).catch((err) => {
+              if (disposedRef.current) return;
+              showToast(`保存视图偏好失败：${String(err)}`);
+              if (scaleModeSeqRef.current === actionSeq) {
+                setScaleMode(prev);
+              }
+            });
             inputRef.current?.focusIme();
           }}
           qualityMode={qualityMode}

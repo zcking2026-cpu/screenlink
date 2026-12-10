@@ -361,6 +361,8 @@ export interface AppPreferences {
   hud_pinned: boolean;
 }
 
+export type PreferencesPatch = Partial<AppPreferences>;
+
 export type CoreEvent =
   | { HostApprovalRequested: HostApprovalRequest }
   | { HostApprovalExpired: { request_id: number; device_id: string } }
@@ -447,6 +449,8 @@ export const tauriApi = {
     invoke<void>("set_accepting_connections", { accepting }),
   getPreferences: () => invoke<AppPreferences>("get_preferences"),
   updatePreferences: (prefs: AppPreferences) => invoke<void>("update_preferences", { prefs }),
+  patchPreferences: (patch: PreferencesPatch) =>
+    invoke<AppPreferences>("patch_preferences", { patch }),
   patchViewerPreferences: (patch: { defaultScaleMode?: "fit" | "actual"; hudPinned?: boolean }) =>
     invoke<AppPreferences>("patch_viewer_preferences", {
       defaultScaleMode: patch.defaultScaleMode ?? null,
@@ -470,11 +474,11 @@ export const tauriApi = {
   switchDisplay: (sessionId: string, displayId: number) =>
     invoke<void>("switch_display", { sessionId, displayId }),
   setQualityMode: (sessionId: string, mode: QualityMode) =>
-    invoke<void>("set_quality_mode", { sessionId, mode }),
+    invoke<string | null>("set_quality_mode", { sessionId, mode }),
   setResolutionPreset: (sessionId: string, preset: ResolutionPreset) =>
-    invoke<void>("set_resolution_preset", { sessionId, preset }),
+    invoke<string | null>("set_resolution_preset", { sessionId, preset }),
   setTargetFps: (sessionId: string, fps: TargetFps) =>
-    invoke<void>("set_target_fps", { sessionId, fps }),
+    invoke<string | null>("set_target_fps", { sessionId, fps }),
   negotiateVideoCodec: (
     sessionId: string,
     preferredCodec: VideoCodecKind | null,
@@ -488,7 +492,7 @@ export const tauriApi = {
       supportedModes,
     }),
   setClipboardEnabled: (sessionId: string, enabled: boolean) =>
-    invoke<void>("set_clipboard_enabled", { sessionId, enabled }),
+    invoke<string | null>("set_clipboard_enabled", { sessionId, enabled }),
   sendShortcut: (sessionId: string, shortcut: ShortcutId) =>
     invoke<void>("send_shortcut", { sessionId, shortcut }),
   listRemoteDir: (sessionId: string, path: string | null) =>

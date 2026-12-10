@@ -4,6 +4,7 @@ import {
   type HostServiceStatusDto,
   type LocalInfoDto,
   type PermissionReport,
+  type PreferencesPatch,
   type QualityMode,
   type ResolutionPreset,
   type TargetFps,
@@ -28,6 +29,7 @@ interface PreferencesViewProps {
   hostServiceBusy?: boolean;
   hostServiceError?: string | null;
   onUpdatePreferences: (next: AppPreferences) => Promise<void>;
+  onPatchPreferences?: (patch: PreferencesPatch) => Promise<AppPreferences>;
   onToggleAccepting: (accepting: boolean) => Promise<void>;
   onInstallHostService: () => Promise<void>;
   onUninstallHostService: () => Promise<void>;
@@ -44,6 +46,7 @@ export function PreferencesView({
   hostServiceBusy = false,
   hostServiceError = null,
   onUpdatePreferences,
+  onPatchPreferences,
   onToggleAccepting,
   onInstallHostService,
   onUninstallHostService,
@@ -60,11 +63,21 @@ export function PreferencesView({
   const [error, setError] = useState<string | null>(null);
   const savingRef = useRef(false);
   const latestPrefsRef = useRef<AppPreferences | null>(prefs ?? draft);
+  const dirtyDisplayNameRef = useRef(false);
+  const dirtyQuicPortRef = useRef(false);
 
   useEffect(() => {
-    if (prefs) {
-      latestPrefsRef.current = prefs;
-      setDraft(prefs);
+    if (!prefs) return;
+    latestPrefsRef.current = prefs;
+    setDraft((prev) => {
+      if (!prev) return prefs;
+      return {
+        ...prefs,
+        display_name: dirtyDisplayNameRef.current ? prev.display_name : prefs.display_name,
+        quic_port: dirtyQuicPortRef.current ? prev.quic_port : prefs.quic_port,
+      };
+    });
+    if (!dirtyQuicPortRef.current) {
       setQuicPortText(String(prefs.quic_port));
     }
   }, [prefs]);
@@ -77,24 +90,83 @@ export function PreferencesView({
     );
   }
 
-  const persist = async (next: AppPreferences) => {
+  const persistPatch = async (
+    patch: PreferencesPatch,
+    options?: { clearIdentityDirty?: boolean }
+  ) => {
     if (savingRef.current) return;
     savingRef.current = true;
-    const previous = latestPrefsRef.current ?? draft;
-    setDraft(next);
-    setQuicPortText(String(next.quic_port));
+    const base = latestPrefsRef.current ?? draft;
+    const optimisticMerged: AppPreferences = { ...base, ...patch };
+    const optimisticDraft: AppPreferences = {
+      ...optimisticMerged,
+      display_name:
+        patch.display_name !== undefined
+          ? optimisticMerged.display_name
+          : dirtyDisplayNameRef.current
+            ? draft.display_name
+            : optimisticMerged.display_name,
+      quic_port:
+        patch.quic_port !== undefined
+          ? optimisticMerged.quic_port
+          : dirtyQuicPortRef.current
+            ? draft.quic_port
+            : optimisticMerged.quic_port,
+    };
+    setDraft(optimisticDraft);
+    if (patch.quic_port !== undefined || !dirtyQuicPortRef.current) {
+      setQuicPortText(String(optimisticDraft.quic_port));
+    }
     setSaving(true);
     setError(null);
     try {
-      await onUpdatePreferences(next);
-      latestPrefsRef.current = next;
+      let saved: AppPreferences;
+      if (onPatchPreferences) {
+        saved = await onPatchPreferences(patch);
+      } else {
+        await onUpdatePreferences(optimisticMerged);
+        saved = optimisticMerged;
+      }
+      if (options?.clearIdentityDirty) {
+        dirtyDisplayNameRef.current = false;
+        dirtyQuicPortRef.current = false;
+      }
+      latestPrefsRef.current = saved;
+      setDraft((prev) => {
+        const keepName = !options?.clearIdentityDirty && dirtyDisplayNameRef.current;
+        const keepPort = !options?.clearIdentityDirty && dirtyQuicPortRef.current;
+        return {
+          ...saved,
+          display_name: keepName && prev ? prev.display_name : saved.display_name,
+          quic_port: keepPort && prev ? prev.quic_port : saved.quic_port,
+        };
+      });
+      if (options?.clearIdentityDirty || !dirtyQuicPortRef.current) {
+        setQuicPortText(String(saved.quic_port));
+      }
       setSavedToast(true);
       window.setTimeout(() => setSavedToast(false), 1400);
     } catch (err) {
       // Roll back draft & theme to the latest authoritative preferences on persistence failure
-      const rollback = latestPrefsRef.current ?? previous;
-      setDraft(rollback);
-      setQuicPortText(String(rollback.quic_port));
+      const rollback = latestPrefsRef.current ?? base;
+      setDraft((prev) => {
+        const keepName = patch.display_name === undefined && dirtyDisplayNameRef.current;
+        const keepPort = patch.quic_port === undefined && dirtyQuicPortRef.current;
+        return {
+          ...rollback,
+          display_name: keepName && prev ? prev.display_name : rollback.display_name,
+          quic_port: keepPort && prev ? prev.quic_port : rollback.quic_port,
+        };
+      });
+      if (patch.quic_port !== undefined || !dirtyQuicPortRef.current) {
+        setQuicPortText(String(rollback.quic_port));
+      }
+      if (patch.display_name !== undefined) {
+        dirtyDisplayNameRef.current = false;
+      }
+      if (patch.quic_port !== undefined) {
+        dirtyQuicPortRef.current = false;
+      }
       const root = document.documentElement;
       if (rollback.theme === "light" || rollback.theme === "dark") {
         root.setAttribute("data-theme", rollback.theme);
@@ -115,8 +187,7 @@ export function PreferencesView({
       if (!picked || savingRef.current) return;
       const base = latestPrefsRef.current ?? draft;
       if (base.allowed_roots.includes(picked)) return;
-      await persist({
-        ...base,
+      await persistPatch({
         allowed_roots: [...base.allowed_roots, picked],
       });
     } catch (err) {
@@ -131,8 +202,7 @@ export function PreferencesView({
       setError("至少需保留一个共享根目录。");
       return;
     }
-    await persist({
-      ...base,
+    await persistPatch({
       allowed_roots: base.allowed_roots.filter((r) => r !== root),
     });
   };
@@ -142,9 +212,7 @@ export function PreferencesView({
     try {
       const picked = await tauriApi.pickDirectory("选择默认文件接收目录");
       if (!picked || savingRef.current) return;
-      const base = latestPrefsRef.current ?? draft;
-      await persist({
-        ...base,
+      await persistPatch({
         receive_dir: picked,
       });
     } catch (err) {
@@ -160,14 +228,17 @@ export function PreferencesView({
 
   const handleSaveIdentityAndPorts = async () => {
     const port = clampPort(quicPortText, 27890);
-    const discPort = Math.max(1024, Math.min(65535, Number(draft.discovery_port) || 27891));
+    const base = latestPrefsRef.current ?? draft;
+    const discPort = Math.max(1024, Math.min(65535, Number(base.discovery_port) || 27891));
     setQuicPortText(String(port));
-    await persist({
-      ...draft,
-      display_name: draft.display_name.trim() || "ScreenLink Device",
-      quic_port: port,
-      discovery_port: discPort,
-    });
+    await persistPatch(
+      {
+        display_name: draft.display_name.trim() || "ScreenLink Device",
+        quic_port: port,
+        discovery_port: discPort,
+      },
+      { clearIdentityDirty: true }
+    );
   };
 
   const runServiceAction = async (action: () => Promise<void>) => {
@@ -421,7 +492,7 @@ export function PreferencesView({
                     type="button"
                     data-active={draft.target_fps === opt.value}
                     disabled={saving}
-                    onClick={() => void persist({ ...draft, target_fps: opt.value })}
+                    onClick={() => void persistPatch({ target_fps: opt.value })}
                     className="sl-segmented-item tabular-nums !px-2.5"
                   >
                     {opt.label}
@@ -453,7 +524,7 @@ export function PreferencesView({
                     type="button"
                     data-active={draft.default_quality === opt.value}
                     disabled={saving}
-                    onClick={() => void persist({ ...draft, default_quality: opt.value })}
+                    onClick={() => void persistPatch({ default_quality: opt.value })}
                     className="sl-segmented-item"
                   >
                     {opt.label}
@@ -485,7 +556,7 @@ export function PreferencesView({
                     type="button"
                     data-active={draft.default_resolution === opt.value}
                     disabled={saving}
-                    onClick={() => void persist({ ...draft, default_resolution: opt.value })}
+                    onClick={() => void persistPatch({ default_resolution: opt.value })}
                     className="sl-segmented-item"
                   >
                     {opt.label}
@@ -580,7 +651,11 @@ export function PreferencesView({
                   <input
                     type="text"
                     value={draft.display_name}
-                    onChange={(e) => setDraft({ ...draft, display_name: e.target.value })}
+                    onChange={(e) => {
+                      dirtyDisplayNameRef.current = true;
+                      const value = e.target.value;
+                      setDraft((prev) => (prev ? { ...prev, display_name: value } : prev));
+                    }}
                     className="sl-input"
                   />
                 </label>
@@ -593,13 +668,14 @@ export function PreferencesView({
                     inputMode="numeric"
                     value={quicPortText}
                     onChange={(e) => {
+                      dirtyQuicPortRef.current = true;
                       const digits = e.target.value.replace(/[^0-9]/g, "").slice(0, 5);
                       setQuicPortText(digits);
                     }}
                     onBlur={() => {
                       const clamped = clampPort(quicPortText, draft.quic_port);
                       setQuicPortText(String(clamped));
-                      setDraft({ ...draft, quic_port: clamped });
+                      setDraft((prev) => (prev ? { ...prev, quic_port: clamped } : prev));
                     }}
                     className="sl-input tabular-nums"
                   />
@@ -647,7 +723,7 @@ export function PreferencesView({
                     type="button"
                     data-active={draft.theme === opt.value}
                     disabled={saving}
-                    onClick={() => void persist({ ...draft, theme: opt.value })}
+                    onClick={() => void persistPatch({ theme: opt.value })}
                     className="sl-segmented-item"
                   >
                     {opt.label}
@@ -673,7 +749,7 @@ export function PreferencesView({
                 aria-checked={draft.map_cmd_to_ctrl}
                 data-checked={draft.map_cmd_to_ctrl}
                 disabled={saving}
-                onClick={() => void persist({ ...draft, map_cmd_to_ctrl: !draft.map_cmd_to_ctrl })}
+                onClick={() => void persistPatch({ map_cmd_to_ctrl: !draft.map_cmd_to_ctrl })}
                 className="sl-switch"
               >
                 <span className="sl-switch-thumb" />
@@ -697,7 +773,7 @@ export function PreferencesView({
                 data-checked={draft.clipboard_enabled}
                 disabled={saving}
                 onClick={() =>
-                  void persist({ ...draft, clipboard_enabled: !draft.clipboard_enabled })
+                  void persistPatch({ clipboard_enabled: !draft.clipboard_enabled })
                 }
                 className="sl-switch"
               >

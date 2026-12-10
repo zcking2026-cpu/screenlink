@@ -19,6 +19,7 @@ import {
   type LocalInfoDto,
   type PermissionReport,
   type PortFallbackNotice,
+  type PreferencesPatch,
   type TransferProgressEvent,
   type TrustedPeerInfo,
   isTauriRuntime,
@@ -570,6 +571,35 @@ function MainAppWindow() {
     }
   };
 
+  const handlePatchPreferences = async (patch: PreferencesPatch): Promise<AppPreferences> => {
+    const prevTheme = prefs?.theme;
+    const commitEpoch = ++prefsEpochRef.current;
+    if (patch.theme !== undefined) {
+      applyDocumentTheme(patch.theme);
+    }
+    try {
+      const saved = await tauriApi.patchPreferences(patch);
+      if (prefsEpochRef.current === commitEpoch) {
+        setPrefs((prev) => (prev && arePreferencesEqual(prev, saved) ? prev : saved));
+        applyDocumentTheme(saved.theme);
+      }
+      if (
+        patch.display_name !== undefined ||
+        patch.quic_port !== undefined ||
+        patch.discovery_port !== undefined ||
+        patch.accepting_connections !== undefined
+      ) {
+        await refreshLocalAndPerms();
+      }
+      return saved;
+    } catch (err) {
+      if (prefsEpochRef.current === commitEpoch && patch.theme !== undefined) {
+        applyDocumentTheme(prevTheme);
+      }
+      throw err;
+    }
+  };
+
   const handleCancelTransfer = async (sessionId: string, transferId: number) => {
     try {
       await tauriApi.cancelTransfer(sessionId, transferId);
@@ -685,6 +715,7 @@ function MainAppWindow() {
               hostServiceBusy={hostServiceBusy}
               hostServiceError={hostServiceError}
               onUpdatePreferences={handleUpdatePreferences}
+              onPatchPreferences={handlePatchPreferences}
               onToggleAccepting={handleToggleAccepting}
               onInstallHostService={handleInstallHostService}
               onUninstallHostService={handleUninstallHostService}
@@ -734,9 +765,12 @@ export function App() {
   useEffect(() => {
     if (!sessionId || !isTauriRuntime()) return;
     let active = true;
+    let themeEventReceived = false;
     let unlisten: (() => void) | null = null;
     void onPreferencesChanged((p) => {
-      if (active) applyDocumentTheme(p.theme);
+      if (!active) return;
+      themeEventReceived = true;
+      applyDocumentTheme(p.theme);
     }).then((fn) => {
       if (active) {
         unlisten = fn;
@@ -747,7 +781,7 @@ export function App() {
     void tauriApi
       .getPreferences()
       .then((p) => {
-        if (active) applyDocumentTheme(p.theme);
+        if (active && !themeEventReceived) applyDocumentTheme(p.theme);
       })
       .catch(() => {});
     return () => {

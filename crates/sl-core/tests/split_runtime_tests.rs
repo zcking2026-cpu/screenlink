@@ -16,8 +16,8 @@ use sl_core::{
 use sl_identity::{DeviceIdentity, TrustedPeerStore};
 use sl_input::MockInjector;
 use sl_protocol::{
-    DisplayInfo, OsKind, PermissionReport, PhysicalKeyCode, QualityMode, ResolutionPreset,
-    SessionCloseReason, TargetFps,
+    DisplayInfo, OsKind, PermissionReport, PhysicalKeyCode, QualityMode, RejectReason,
+    ResolutionPreset, SessionCloseReason, TargetFps,
 };
 use sl_transfer::AllowedRootsPolicy;
 use sl_transport::{QuicTransport, QuicTransportConfig};
@@ -1320,6 +1320,312 @@ async fn controller_runtime_auto_applies_saved_video_preferences_on_connect() {
         Some((120, 1920, 1080)),
         "ControllerRuntime must auto-apply persisted target_fps and default_resolution upon activation"
     );
+
+    ctrl.shutdown().await;
+    host_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn viewer_only_and_display_name_preference_updates_preserve_active_incoming_stream() {
+    let host_dir = tempdir().unwrap();
+    let ctrl_dir = tempdir().unwrap();
+
+    // Host has default prefs (60 fps / Auto / Logical1x) on a 120 Hz 2560x1440 HiDPI display
+    // where Logical1x = 1280x720 and Native = 2560x1440.
+    let mut host_prefs = AppPreferences::for_test(host_dir.path());
+    host_prefs.display_name = "Preserve-Stream-Host".to_string();
+    let (host_daemon, mut host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        host_prefs,
+        HostRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(vec![DisplayInfo {
+                        id: 0,
+                        name: "Retina 120Hz".to_string(),
+                        width_px: 2560,
+                        height_px: 1440,
+                        logical_width: 1280,
+                        logical_height: 720,
+                        scale_factor: 2.0,
+                        x: 0,
+                        y: 0,
+                        is_primary: true,
+                        refresh_hz: Some(120),
+                    }])),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start host daemon");
+    let host_port = host_daemon.local_device_info().quic_port;
+
+    // Controller has saved prefs (120 fps / Smooth / Native -> 2560x1440 @ 120 fps).
+    let mut ctrl_prefs = AppPreferences::for_test(ctrl_dir.path());
+    ctrl_prefs.display_name = "Native-120-Controller".to_string();
+    ctrl_prefs.target_fps = TargetFps::Fps120;
+    ctrl_prefs.default_quality = QualityMode::Smooth;
+    ctrl_prefs.default_resolution = ResolutionPreset::Native;
+    ctrl_prefs.clipboard_enabled = false;
+    let (ctrl, mut ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.path().to_path_buf(),
+        ctrl_prefs,
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start controller");
+
+    let session = ctrl
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("connect to host");
+    assert_eq!(
+        session.initial_video_settings(),
+        Some((
+            TargetFps::Fps120,
+            QualityMode::Smooth,
+            ResolutionPreset::Native
+        ))
+    );
+    assert!(!session.clipboard_enabled());
+
+    let confirm_sess = Arc::clone(&session);
+    let confirm_task = tokio::spawn(async move {
+        confirm_sess
+            .confirm_host_identity(HostConfirmAction::ConfirmFirstUse)
+            .await
+    });
+
+    let req_id = recv_event_matching(&mut host_ev_rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::HostApprovalRequested(req) => Some(req.request_id),
+        _ => None,
+    })
+    .await
+    .expect("approval request");
+    host_daemon
+        .submit_host_approval(req_id, HostApprovalDecision::AllowOnce)
+        .await
+        .expect("allow session");
+    confirm_task
+        .await
+        .expect("confirm join")
+        .expect("confirm ok");
+
+    let matched = recv_event_matching(&mut ctrl_ev_rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::VideoPipelineChanged {
+            applied_fps,
+            coded_width,
+            coded_height,
+            ..
+        } if *applied_fps == 120 && *coded_width == 2560 && *coded_height == 1440 => {
+            Some((*applied_fps, *coded_width, *coded_height))
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(matched, Some((120, 2560, 1440)));
+
+    // Wait until the capture thread has finished switching from the host's initial 1280x720
+    // frame size to the negotiated 2560x1440 Native frame so an in-flight pre-switch frame
+    // cannot trigger a delayed Tile dimension rollover during the quiet assertion window below.
+    let settled_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (w, h, _, _) = session.framebuffer_snapshot();
+        if w == 2560 && h == 1440 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < settled_deadline,
+            "timed out waiting for first 2560x1440 frame; last dims=({w}, {h})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    session.ping().await.expect("ping after 2560x1440 settle");
+    while ctrl_ev_rx.try_recv().is_ok() {}
+
+    let (_, initial_fps, initial_gen, _) = session.active_pipeline_state();
+    assert_eq!(initial_fps, 120);
+
+    // 1) Viewer-only preference update on Host must NOT reset active incoming stream.
+    let mut viewer_only = host_daemon.get_preferences();
+    viewer_only.hud_pinned = true;
+    viewer_only.default_scale_mode = "actual".to_string();
+    host_daemon
+        .update_preferences(viewer_only)
+        .await
+        .expect("update viewer-only prefs");
+    session.ping().await.expect("ping after viewer-only update");
+
+    let unexpected_after_viewer =
+        recv_event_matching(&mut ctrl_ev_rx, Duration::from_millis(300), |ev| match ev {
+            CoreEvent::VideoPipelineChanged {
+                applied_fps,
+                coded_width,
+                coded_height,
+                ..
+            } => Some((*applied_fps, *coded_width, *coded_height)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        unexpected_after_viewer, None,
+        "viewer-only Host preference update must not reset active 120 fps / 2560x1440 stream"
+    );
+    let (_, fps_after_viewer, gen_after_viewer, _) = session.active_pipeline_state();
+    assert_eq!(fps_after_viewer, 120);
+    assert_eq!(gen_after_viewer, initial_gen);
+
+    // 2) display_name-only preference update on Host must ALSO preserve active incoming stream.
+    let mut rename_only = host_daemon.get_preferences();
+    rename_only.display_name = "Renamed-Host".to_string();
+    host_daemon
+        .update_preferences(rename_only)
+        .await
+        .expect("update display_name");
+    assert_eq!(host_daemon.local_device_info().display_name, "Renamed-Host");
+    session
+        .ping()
+        .await
+        .expect("ping after display_name update");
+
+    let unexpected_after_rename =
+        recv_event_matching(&mut ctrl_ev_rx, Duration::from_millis(300), |ev| match ev {
+            CoreEvent::VideoPipelineChanged {
+                applied_fps,
+                coded_width,
+                coded_height,
+                ..
+            } => Some((*applied_fps, *coded_width, *coded_height)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        unexpected_after_rename, None,
+        "display_name-only Host preference update must not reset active 120 fps / 2560x1440 stream"
+    );
+    let (_, fps_after_rename, gen_after_rename, _) = session.active_pipeline_state();
+    assert_eq!(fps_after_rename, 120);
+    assert_eq!(gen_after_rename, initial_gen);
+
+    ctrl.shutdown().await;
+    host_daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_accepting_connections_save_keeps_live_admission_gate_closed() {
+    let host_dir = tempdir().unwrap();
+    let ctrl_dir = tempdir().unwrap();
+    let prefs_path = host_dir.path().join("preferences.json");
+
+    let mut host_prefs = AppPreferences::for_test(host_dir.path());
+    host_prefs.display_name = "Closed-Gate-Host".to_string();
+    host_prefs.accepting_connections = false;
+    host_prefs.save(&prefs_path).expect("save initial prefs");
+
+    let (host_daemon, _host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.path().to_path_buf(),
+        host_prefs.clone(),
+        HostRuntimeHooks {
+            os_kind: OsKind::MacOS,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(granted_permissions),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(default_displays())),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start host daemon");
+    let host_port = host_daemon.local_device_info().quic_port;
+    assert!(!host_daemon.local_device_info().accepting_connections);
+    assert!(!host_daemon.discovery_beacon_snapshot().accepting_connections);
+
+    // Replace preferences.json with a directory so atomic rename deterministically fails on Windows & Unix.
+    std::fs::remove_file(&prefs_path).expect("remove preferences.json");
+    std::fs::create_dir(&prefs_path).expect("create blocking directory at preferences.json");
+
+    let err = host_daemon.set_accepting_connections(true).await;
+    assert!(
+        err.is_err(),
+        "set_accepting_connections(true) must fail when preferences.json cannot be saved"
+    );
+    assert!(!host_daemon.local_device_info().accepting_connections);
+    assert!(!host_daemon.discovery_beacon_snapshot().accepting_connections);
+    assert!(!host_daemon.get_preferences().accepting_connections);
+
+    // Remove the blocking directory and save preferences with accepting_connections=false.
+    std::fs::remove_dir(&prefs_path).expect("remove blocking directory");
+    let mut restored_prefs = host_daemon.get_preferences();
+    restored_prefs.accepting_connections = false;
+    host_daemon
+        .update_preferences(restored_prefs)
+        .await
+        .expect("recreate preferences.json with accepting_connections=false");
+
+    // Connect a ControllerRuntime and verify the live admission gate STILL rejects with HostNotAccepting.
+    let mut ctrl_prefs = AppPreferences::for_test(ctrl_dir.path());
+    ctrl_prefs.display_name = "Rejected-Controller".to_string();
+    let (ctrl, mut ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.path().to_path_buf(),
+        ctrl_prefs,
+        ControllerRuntimeHooks {
+            os_kind: OsKind::Windows,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start controller");
+
+    let session = ctrl
+        .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+        .await
+        .expect("transport connect");
+    let confirm_res = session
+        .confirm_host_identity(HostConfirmAction::ConfirmFirstUse)
+        .await;
+    assert!(
+        confirm_res.is_err(),
+        "live admission gate must reject incoming connection after failed accepting save"
+    );
+    assert_eq!(
+        session.state(),
+        ControllerSessionState::Rejected(RejectReason::HostNotAccepting)
+    );
+
+    let rejected_reason =
+        recv_event_matching(&mut ctrl_ev_rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ControllerSessionRejected { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .await;
+    assert_eq!(rejected_reason, Some(RejectReason::HostNotAccepting));
 
     ctrl.shutdown().await;
     host_daemon.shutdown().await;

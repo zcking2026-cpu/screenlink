@@ -344,11 +344,11 @@ impl HostService {
 
     pub async fn update_live_settings(
         &self,
-        display_name: String,
-        target_fps: TargetFps,
-        quality: QualityMode,
-        resolution: ResolutionPreset,
-        clipboard_enabled: bool,
+        display_name: Option<String>,
+        target_fps: Option<TargetFps>,
+        quality: Option<QualityMode>,
+        resolution: Option<ResolutionPreset>,
+        clipboard_enabled: Option<bool>,
         allowed_roots: Option<AllowedRootsPolicy>,
     ) -> Result<(), CoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -851,11 +851,11 @@ enum AdmissionCmd {
         reply_tx: oneshot::Sender<()>,
     },
     UpdateSettings {
-        display_name: String,
-        target_fps: TargetFps,
-        quality: QualityMode,
-        resolution: ResolutionPreset,
-        clipboard_enabled: bool,
+        display_name: Option<String>,
+        target_fps: Option<TargetFps>,
+        quality: Option<QualityMode>,
+        resolution: Option<ResolutionPreset>,
+        clipboard_enabled: Option<bool>,
         allowed_roots: Option<AllowedRootsPolicy>,
         reply_tx: oneshot::Sender<()>,
     },
@@ -1050,18 +1050,39 @@ impl AdmissionActor {
                 allowed_roots,
                 reply_tx,
             } => {
-                self.config.display_name = display_name;
-                self.config.initial_target_fps = target_fps;
-                self.config.initial_quality = quality;
-                self.config.initial_resolution = resolution;
-                self.config.initial_clipboard_enabled = clipboard_enabled;
+                if let Some(name) = display_name {
+                    self.config.display_name = name;
+                }
+                if let Some(fps) = target_fps {
+                    self.config.initial_target_fps = fps;
+                }
+                if let Some(q) = quality {
+                    self.config.initial_quality = q;
+                }
+                if let Some(res) = resolution {
+                    self.config.initial_resolution = res;
+                }
+                if let Some(clip) = clipboard_enabled {
+                    self.config.initial_clipboard_enabled = clip;
+                }
                 if let Some(roots) = allowed_roots {
                     if let Ok(mut guard) = self.allowed_roots.write() {
                         *guard = roots;
                     }
                 }
-                if let Some(active) = &self.active_session {
-                    active.apply_live_settings(target_fps, quality, resolution, clipboard_enabled);
+                if target_fps.is_some()
+                    || quality.is_some()
+                    || resolution.is_some()
+                    || clipboard_enabled.is_some()
+                {
+                    if let Some(active) = &self.active_session {
+                        active.apply_live_settings(
+                            target_fps,
+                            quality,
+                            resolution,
+                            clipboard_enabled,
+                        );
+                    }
                 }
                 let _ = reply_tx.send(());
             }
@@ -1738,9 +1759,9 @@ enum MediaCmd {
         supported_modes: Vec<HwVideoModeCap>,
     },
     LiveSettings {
-        target_fps: TargetFps,
-        quality: QualityMode,
-        resolution: ResolutionPreset,
+        target_fps: Option<TargetFps>,
+        quality: Option<QualityMode>,
+        resolution: Option<ResolutionPreset>,
     },
     TileRollover(RolloverReason),
     DisplaysRefreshed(Vec<DisplayInfo>),
@@ -2984,18 +3005,22 @@ impl RunningHostSession {
     }
     fn apply_live_settings(
         &self,
-        target_fps: TargetFps,
-        quality: QualityMode,
-        resolution: ResolutionPreset,
-        clipboard_enabled: bool,
+        target_fps: Option<TargetFps>,
+        quality: Option<QualityMode>,
+        resolution: Option<ResolutionPreset>,
+        clipboard_enabled: Option<bool>,
     ) {
-        let _ = self.media_cmd_tx.send(MediaCmd::LiveSettings {
-            target_fps,
-            quality,
-            resolution,
-        });
-        self.host_clipboard_enabled
-            .store(clipboard_enabled, Ordering::SeqCst);
+        if target_fps.is_some() || quality.is_some() || resolution.is_some() {
+            let _ = self.media_cmd_tx.send(MediaCmd::LiveSettings {
+                target_fps,
+                quality,
+                resolution,
+            });
+        }
+        if let Some(enabled) = clipboard_enabled {
+            self.host_clipboard_enabled
+                .store(enabled, Ordering::SeqCst);
+        }
     }
 
     /// Synchronous, ordered teardown invariant:
@@ -4445,16 +4470,28 @@ impl UnifiedMediaController {
                 quality,
                 resolution,
             } => {
-                let res_changed = self.resolution_preset != resolution;
-                self.target_fps = target_fps;
-                self.quality_mode = quality;
-                self.resolution_preset = resolution;
+                let next_fps = target_fps.unwrap_or(self.target_fps);
+                let next_quality = quality.unwrap_or(self.quality_mode);
+                let next_res = resolution.unwrap_or(self.resolution_preset);
+                let fps_changed = self.target_fps != next_fps;
+                let quality_changed = self.quality_mode != next_quality;
+                let res_changed = self.resolution_preset != next_res;
+                if !fps_changed && !quality_changed && !res_changed {
+                    return true;
+                }
+                self.target_fps = next_fps;
+                self.quality_mode = next_quality;
+                self.resolution_preset = next_res;
                 let settings = self.current_capture_settings();
                 let should_rollover_tile = if let MediaBackend::Tile(tile) = &mut self.backend {
-                    if let Some(enc) = tile.encoder.as_mut() {
-                        enc.set_mode(quality);
+                    if quality_changed {
+                        if let Some(enc) = tile.encoder.as_mut() {
+                            enc.set_mode(self.quality_mode);
+                        }
                     }
-                    let _ = tile.settings_tx.send(settings);
+                    if fps_changed || res_changed {
+                        let _ = tile.settings_tx.send(settings);
+                    }
                     res_changed
                 } else {
                     false
@@ -4464,7 +4501,27 @@ impl UnifiedMediaController {
                         .rollover_tile_generation(RolloverReason::ResolutionChange)
                         .await;
                 }
-                self.reconcile_pipeline(false).await
+                let alive = self.reconcile_pipeline(false).await;
+                if alive && matches!(self.backend, MediaBackend::Tile(_)) {
+                    if should_rollover_tile {
+                        return self
+                            .rollover_tile_generation(RolloverReason::ResolutionChange)
+                            .await;
+                    }
+                    if fps_changed {
+                        let (w, h, applied_fps) = self.compute_tile_geometry();
+                        if self.coded_width != w
+                            || self.coded_height != h
+                            || self.applied_fps != applied_fps
+                        {
+                            self.coded_width = w;
+                            self.coded_height = h;
+                            self.applied_fps = applied_fps;
+                            self.emit_pipeline_state(None);
+                        }
+                    }
+                }
+                alive
             }
             MediaCmd::TileRollover(reason) => {
                 if matches!(self.backend, MediaBackend::Tile(_)) {
@@ -4599,24 +4656,34 @@ impl UnifiedMediaController {
                 target_fps,
                 quality,
                 resolution,
-            } if quality != QualityMode::CrispText => {
-                let old_fps = self.target_fps;
-                let old_quality = self.quality_mode;
-                let old_res = self.resolution_preset;
-                self.target_fps = target_fps;
-                self.quality_mode = quality;
-                self.resolution_preset = resolution;
-                if self.try_update_hw_in_place() {
+            } if quality != Some(QualityMode::CrispText) => {
+                let next_fps = target_fps.unwrap_or(self.target_fps);
+                let next_quality = quality.unwrap_or(self.quality_mode);
+                let next_res = resolution.unwrap_or(self.resolution_preset);
+                if next_fps == self.target_fps
+                    && next_quality == self.quality_mode
+                    && next_res == self.resolution_preset
+                {
                     None
                 } else {
-                    self.target_fps = old_fps;
-                    self.quality_mode = old_quality;
-                    self.resolution_preset = old_res;
-                    Some(MediaCmd::LiveSettings {
-                        target_fps,
-                        quality,
-                        resolution,
-                    })
+                    let old_fps = self.target_fps;
+                    let old_quality = self.quality_mode;
+                    let old_res = self.resolution_preset;
+                    self.target_fps = next_fps;
+                    self.quality_mode = next_quality;
+                    self.resolution_preset = next_res;
+                    if self.try_update_hw_in_place() {
+                        None
+                    } else {
+                        self.target_fps = old_fps;
+                        self.quality_mode = old_quality;
+                        self.resolution_preset = old_res;
+                        Some(MediaCmd::LiveSettings {
+                            target_fps,
+                            quality,
+                            resolution,
+                        })
+                    }
                 }
             }
             other => Some(other),

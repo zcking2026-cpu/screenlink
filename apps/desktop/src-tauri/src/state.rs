@@ -110,6 +110,27 @@ struct CachedHostState {
     service_meta: Option<CachedServiceMeta>,
 }
 
+/// Partial field-scoped preference patch so individual UI controls never overwrite concurrent
+/// edits made from other windows (e.g. remote HUD toggles vs main `PreferencesView` form).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreferencesPatch {
+    pub display_name: Option<String>,
+    pub quic_port: Option<u16>,
+    pub discovery_port: Option<u16>,
+    pub target_fps: Option<TargetFps>,
+    pub default_quality: Option<QualityMode>,
+    pub default_resolution: Option<ResolutionPreset>,
+    pub clipboard_enabled: Option<bool>,
+    pub map_cmd_to_ctrl: Option<bool>,
+    pub receive_dir: Option<PathBuf>,
+    pub allowed_roots: Option<Vec<PathBuf>>,
+    pub theme: Option<String>,
+    pub accepting_connections: Option<bool>,
+    pub default_scale_mode: Option<String>,
+    pub hud_pinned: Option<bool>,
+}
+
 /// Complete per-session UI snapshot returned by `get_session_snapshot` so newly mounted
 /// standalone session windows never miss events emitted before the frontend finished mounting.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,6 +199,19 @@ impl TrackedSession {
             pipeline_generation: 0,
             active_display_id: 0,
         }
+    }
+
+    fn from_session(session: &ControllerSession, fallback_prefs: &AppPreferences) -> Self {
+        let mut tracked = Self::from_prefs(fallback_prefs);
+        if let Some((target_fps, quality_mode, resolution_preset)) = session.initial_video_settings()
+        {
+            tracked.target_fps = target_fps;
+            tracked.quality_mode = quality_mode;
+            tracked.resolution_preset = resolution_preset;
+            tracked.applied_fps = target_fps.effective_hz(None, None) as u16;
+        }
+        tracked.clipboard_enabled = session.clipboard_enabled();
+        tracked
     }
 }
 
@@ -395,6 +429,60 @@ impl AppState {
         let mut next = self.get_preferences();
         mutate(&mut next);
         self.update_preferences_locked(next).await
+    }
+
+    /// Applies a field-scoped [`PreferencesPatch`] under `self.prefs_update_lock`, updating ONLY
+    /// the fields that are `Some(...)` and preserving concurrent edits to all other fields.
+    pub async fn apply_preferences_patch(
+        &self,
+        patch: PreferencesPatch,
+    ) -> Result<AppPreferences, String> {
+        self.patch_preferences(|prefs| {
+            if let Some(display_name) = patch.display_name {
+                prefs.display_name = display_name;
+            }
+            if let Some(quic_port) = patch.quic_port {
+                prefs.quic_port = quic_port;
+            }
+            if let Some(discovery_port) = patch.discovery_port {
+                prefs.discovery_port = discovery_port;
+            }
+            if let Some(target_fps) = patch.target_fps {
+                prefs.target_fps = target_fps;
+            }
+            if let Some(default_quality) = patch.default_quality {
+                prefs.default_quality = default_quality;
+            }
+            if let Some(default_resolution) = patch.default_resolution {
+                prefs.default_resolution = default_resolution;
+            }
+            if let Some(clipboard_enabled) = patch.clipboard_enabled {
+                prefs.clipboard_enabled = clipboard_enabled;
+            }
+            if let Some(map_cmd_to_ctrl) = patch.map_cmd_to_ctrl {
+                prefs.map_cmd_to_ctrl = map_cmd_to_ctrl;
+            }
+            if let Some(receive_dir) = patch.receive_dir {
+                prefs.receive_dir = receive_dir;
+            }
+            if let Some(allowed_roots) = patch.allowed_roots {
+                prefs.allowed_roots = allowed_roots;
+            }
+            if let Some(theme) = patch.theme {
+                prefs.theme = theme;
+            }
+            if let Some(accepting_connections) = patch.accepting_connections {
+                prefs.accepting_connections = accepting_connections;
+            }
+            if let Some(default_scale_mode) = patch.default_scale_mode {
+                prefs.default_scale_mode =
+                    sl_core::normalize_scale_mode(&default_scale_mode).to_string();
+            }
+            if let Some(hud_pinned) = patch.hud_pinned {
+                prefs.hud_pinned = hud_pinned;
+            }
+        })
+        .await
     }
 
     pub async fn list_discovered_peers_dto(&self) -> Vec<DiscoveredPeerInfo> {
@@ -922,7 +1010,7 @@ impl AppState {
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map
             .entry(session.session_id().to_string())
-            .or_insert_with(|| TrackedSession::from_prefs(&prefs));
+            .or_insert_with(|| TrackedSession::from_session(session, &prefs));
         entry.owner_window_label = Some(window_label);
         entry.state = session.state();
         if let Some(info) = session.host_info() {
@@ -999,14 +1087,26 @@ impl AppState {
     /// Update cached per-session snapshot fields from the `ControllerRuntime` `CoreEvent` stream.
     pub fn apply_core_event(&self, event: &CoreEvent) {
         let prefs = self.get_preferences();
+        let live_session = match event {
+            CoreEvent::HostIdentityConfirmationRequired(prompt) => {
+                self.controller.get_controller_session(&prompt.session_id)
+            }
+            CoreEvent::ControllerSessionActivated { session_id, .. } => {
+                self.controller.get_controller_session(session_id)
+            }
+            _ => None,
+        };
         let mut unregister_sid: Option<String> = None;
         {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             match event {
                 CoreEvent::HostIdentityConfirmationRequired(prompt) => {
-                    let entry = map
-                        .entry(prompt.session_id.clone())
-                        .or_insert_with(|| TrackedSession::from_prefs(&prefs));
+                    let entry = map.entry(prompt.session_id.clone()).or_insert_with(|| {
+                        live_session
+                            .as_deref()
+                            .map(|s| TrackedSession::from_session(s, &prefs))
+                            .unwrap_or_else(|| TrackedSession::from_prefs(&prefs))
+                    });
                     entry.state = ControllerSessionState::PendingHostIdentityConfirmation;
                     entry.pending_identity_prompt = Some((**prompt).clone());
                 }
@@ -1017,9 +1117,12 @@ impl AppState {
                     displays,
                     trusted,
                 } => {
-                    let entry = map
-                        .entry(session_id.clone())
-                        .or_insert_with(|| TrackedSession::from_prefs(&prefs));
+                    let entry = map.entry(session_id.clone()).or_insert_with(|| {
+                        live_session
+                            .as_deref()
+                            .map(|s| TrackedSession::from_session(s, &prefs))
+                            .unwrap_or_else(|| TrackedSession::from_prefs(&prefs))
+                    });
                     entry.state = ControllerSessionState::Active;
                     entry.host_info = Some(host_info.clone());
                     entry.capabilities = Some(capabilities.clone());
@@ -1179,7 +1282,11 @@ impl AppState {
         }
 
         let prefs = self.get_preferences();
-        let base = tracked.unwrap_or_else(|| TrackedSession::from_prefs(&prefs));
+        let base = tracked.unwrap_or_else(|| {
+            live.as_deref()
+                .map(|s| TrackedSession::from_session(s, &prefs))
+                .unwrap_or_else(|| TrackedSession::from_prefs(&prefs))
+        });
 
         if let Some(sess) = live {
             let live_displays = sess.displays();
@@ -1355,8 +1462,8 @@ mod tests {
     use sl_capture::{MockCapturer, MockCursorCapturer};
     use sl_clipboard::MockClipboard;
     use sl_core::{
-        ActiveIncomingSessionInfo, AppPreferences, ControllerRuntime, CoreEvent,
-        HostApprovalRequest, HostDaemonRuntime, HostRuntimeHooks, SystemClock,
+        ActiveIncomingSessionInfo, AppPreferences, ControllerRuntime, ControllerRuntimeHooks,
+        CoreEvent, HostApprovalRequest, HostDaemonRuntime, HostRuntimeHooks, SystemClock,
     };
     use sl_host_ipc::client::{HostClientNotification, HostIpcClient};
     use sl_host_ipc::protocol::HostIpcEvent;
@@ -2270,6 +2377,171 @@ mod tests {
         assert!(!disk_online.hud_pinned);
         assert_eq!(host_runtime.get_preferences().default_quality, QualityMode::Smooth);
 
+        state.shutdown().await;
+        ipc_server.shutdown().await;
+        host_runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_apply_preferences_patch_preserves_concurrent_hud_fields() {
+        let dir = tempdir().expect("create tempdir");
+        let prefs_path = dir.path().join("preferences.json");
+        let mut initial_prefs = AppPreferences::for_test(dir.path());
+        initial_prefs.display_name = "Initial-Host".to_string();
+        initial_prefs.quic_port = 27890;
+        initial_prefs.hud_pinned = false;
+        initial_prefs.save(&prefs_path).expect("save initial prefs");
+
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), initial_prefs)
+                .await
+                .expect("start ControllerRuntime");
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        // Remote HUD pins the toolbar and switches to 1:1 scale mode.
+        let after_hud = state
+            .apply_preferences_patch(PreferencesPatch {
+                hud_pinned: Some(true),
+                default_scale_mode: Some("actual".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("patch hud fields");
+        assert!(after_hud.hud_pinned);
+        assert_eq!(after_hud.default_scale_mode, "actual");
+
+        // PreferencesView saves ONLY display_name & quic_port (even if its local draft was stale).
+        let after_identity = state
+            .apply_preferences_patch(PreferencesPatch {
+                display_name: Some("Renamed-Studio".to_string()),
+                quic_port: Some(29123),
+                ..Default::default()
+            })
+            .await
+            .expect("patch identity & port");
+
+        assert_eq!(after_identity.display_name, "Renamed-Studio");
+        assert_eq!(after_identity.quic_port, 29123);
+        assert!(after_identity.hud_pinned);
+        assert_eq!(after_identity.default_scale_mode, "actual");
+
+        // Verify in-memory state and on-disk preferences.json both preserved the HUD fields.
+        let in_memory = state.get_preferences();
+        assert_eq!(in_memory.display_name, "Renamed-Studio");
+        assert_eq!(in_memory.quic_port, 29123);
+        assert!(in_memory.hud_pinned);
+        assert_eq!(in_memory.default_scale_mode, "actual");
+
+        let on_disk = AppPreferences::load_or_default(&prefs_path).expect("reload prefs.json");
+        assert_eq!(on_disk.display_name, "Renamed-Studio");
+        assert_eq!(on_disk.quic_port, 29123);
+        assert!(on_disk.hud_pinned);
+        assert_eq!(on_disk.default_scale_mode, "actual");
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_session_snapshot_uses_controller_captured_settings_despite_mid_connect_pref_change()
+    {
+        let host_dir = tempdir().expect("create host tempdir");
+        let ctrl_dir = tempdir().expect("create controller tempdir");
+        let (host_runtime, ipc_server) = start_mock_host_daemon(host_dir.path()).await;
+        let host_port = host_runtime.local_device_info().quic_port;
+        assert!(host_port > 0, "mock hostd must bind an ephemeral QUIC port");
+
+        let mut initial_prefs = AppPreferences::for_test(ctrl_dir.path());
+        initial_prefs.default_resolution = ResolutionPreset::Logical1x;
+        initial_prefs.target_fps = TargetFps::Fps60;
+        initial_prefs.default_quality = QualityMode::Auto;
+        initial_prefs.clipboard_enabled = false;
+        initial_prefs
+            .save(&ctrl_dir.path().join("preferences.json"))
+            .expect("save controller prefs");
+
+        let (controller, mut ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+            ctrl_dir.path().to_path_buf(),
+            initial_prefs,
+            ControllerRuntimeHooks {
+                os_kind: OsKind::current(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                shared_link_rate_limit_bps: None,
+                clock: Arc::new(SystemClock::new()),
+                controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+            },
+        )
+        .await
+        .expect("start ControllerRuntime");
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(ctrl_dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(ctrl_dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            ctrl_dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        let session = state
+            .controller
+            .connect_manual(format!("127.0.0.1:{host_port}"), 4096)
+            .await
+            .expect("connect_manual to mock hostd");
+
+        // Mutate global preferences mid-connect BEFORE apply_core_event & register_session_window run.
+        state
+            .apply_preferences_patch(PreferencesPatch {
+                default_resolution: Some(ResolutionPreset::Cap1080p),
+                target_fps: Some(TargetFps::Fps120),
+                default_quality: Some(QualityMode::Smooth),
+                clipboard_enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("mutate global preferences mid-connect");
+
+        // Path 1: CoreEvent arrives before register_session_window -> seeds from ControllerSession.
+        while let Ok(ev) = ctrl_ev_rx.try_recv() {
+            state.apply_core_event(&ev);
+        }
+        state.register_session_window(&session, "session-f005".to_string());
+
+        let snap = state
+            .snapshot_for_window(session.session_id(), "session-f005")
+            .expect("snapshot after apply_core_event + register_session_window");
+        assert_eq!(snap.resolution_preset, ResolutionPreset::Logical1x);
+        assert_eq!(snap.target_fps, TargetFps::Fps60);
+        assert_eq!(snap.quality_mode, QualityMode::Auto);
+        assert!(!snap.clipboard_enabled);
+
+        // Path 2: register_session_window inserts fresh TrackedSession directly from ControllerSession.
+        state.remove_session_tracking(session.session_id());
+        state.register_session_window(&session, "session-f005".to_string());
+        let snap_direct = state
+            .snapshot_for_window(session.session_id(), "session-f005")
+            .expect("snapshot after direct register_session_window");
+        assert_eq!(snap_direct.resolution_preset, ResolutionPreset::Logical1x);
+        assert_eq!(snap_direct.target_fps, TargetFps::Fps60);
+        assert_eq!(snap_direct.quality_mode, QualityMode::Auto);
+        assert!(!snap_direct.clipboard_enabled);
+
+        state
+            .teardown_session(
+                session.session_id(),
+                SessionCloseReason::UserDisconnected,
+                true,
+            )
+            .await;
         state.shutdown().await;
         ipc_server.shutdown().await;
         host_runtime.shutdown().await;

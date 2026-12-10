@@ -2398,11 +2398,11 @@ async fn telemetry_heartbeat_clipboard_flag_isolation_and_atomic_upload_validati
     // Saving unrelated Host preferences (with clipboard_enabled=true) must NOT override
     // Controller's requested_clipboard == false!
     host.update_live_settings(
-        "Host-Review-Renamed".into(),
-        TargetFps::Fps60,
-        QualityMode::Auto,
-        ResolutionPreset::Logical1x,
-        true,
+        Some("Host-Review-Renamed".into()),
+        Some(TargetFps::Fps60),
+        Some(QualityMode::Auto),
+        Some(ResolutionPreset::Logical1x),
+        Some(true),
         None,
     )
     .await
@@ -2417,11 +2417,11 @@ async fn telemetry_heartbeat_clipboard_flag_isolation_and_atomic_upload_validati
 
     // Now Host disables clipboard while Controller tries SetClipboardEnabled(true) -> must stay blocked!
     host.update_live_settings(
-        "Host-Review-Renamed".into(),
-        TargetFps::Fps60,
-        QualityMode::Auto,
-        ResolutionPreset::Logical1x,
-        false,
+        Some("Host-Review-Renamed".into()),
+        Some(TargetFps::Fps60),
+        Some(QualityMode::Auto),
+        Some(ResolutionPreset::Logical1x),
+        Some(false),
         None,
     )
     .await

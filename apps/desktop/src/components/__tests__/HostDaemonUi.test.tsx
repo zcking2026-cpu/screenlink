@@ -11,9 +11,12 @@ import {
   type LocalInfoDto,
   PREFERENCES_CHANGED_TOPIC,
   type PermissionReport,
+  type PreferencesPatch,
+  type SessionSnapshot,
   formatServiceMechanism,
 } from "../../lib/tauriApi";
 import { PreferencesView } from "../PreferencesView";
+import { RemoteSessionWindow } from "../RemoteSessionWindow";
 import { Sidebar } from "../Sidebar";
 
 const mockInvoke = vi.fn();
@@ -34,6 +37,21 @@ vi.mock("@tauri-apps/api/event", () => ({
     return () => {
       set?.delete(handler);
     };
+  }),
+}));
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: vi.fn(async () => () => {}),
+  }),
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    setTitle: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+    isFullscreen: vi.fn(async () => false),
+    setFullscreen: vi.fn(async () => {}),
   }),
 }));
 
@@ -80,6 +98,7 @@ afterEach(() => {
   mockListeners.clear();
   document.documentElement.removeAttribute("data-theme");
   delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -101,6 +120,97 @@ async function clickElement(el: HTMLElement): Promise<void> {
   await act(async () => {
     el.click();
   });
+}
+
+async function setInputValue(input: HTMLInputElement, value: string): Promise<void> {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function stubViewerGlobals(): void {
+  class FakeResizeObserver {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+  class FakeWebSocket {
+    static readonly OPEN = 1;
+    static readonly CLOSED = 3;
+    readyState = FakeWebSocket.OPEN;
+    binaryType = "arraybuffer";
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    send(): void {}
+    close(): void {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+  vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+}
+
+function makeActiveSessionSnapshot(sessionId: string): SessionSnapshot {
+  return {
+    session_id: sessionId,
+    state: "Active",
+    host_info: {
+      device_id: "h".repeat(64),
+      display_name: "Remote Studio",
+      os_kind: "MacOS",
+    },
+    capabilities: {
+      supported_shortcuts: [],
+      supports_cursor_shape: true,
+      supports_unicode_text: true,
+      supported_hw_codecs: [],
+    },
+    displays: [
+      {
+        id: 1,
+        name: "Primary",
+        width_px: 1920,
+        height_px: 1080,
+        logical_width: 1920,
+        logical_height: 1080,
+        scale_factor: 1,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        refresh_hz: 60,
+      },
+    ],
+    pending_identity_prompt: null,
+    capture_status: "Active",
+    telemetry: {
+      rtt_ms: 4,
+      fps: 60,
+      capture_ms: 2,
+      encode_ms: 2,
+      decode_ms: 1,
+      present_ms: 1,
+      pipeline_latency_ms: 10,
+      submitted_draw_fps: 60,
+      dropped_frames: 0,
+      active_pipeline: "Tile",
+      applied_fps: 60,
+    },
+    clipboard_enabled: true,
+    quality_mode: "Auto",
+    resolution_preset: "Logical1x",
+    target_fps: "Fps60",
+    cursor: null,
+    trusted: true,
+    active_pipeline: "Tile",
+    applied_fps: 60,
+    pipeline_generation: 1,
+    active_display_id: 1,
+  };
 }
 
 const okPermissions: PermissionReport = {
@@ -798,30 +908,42 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       preferences: initialPrefs,
     };
 
+    let serverPrefs: AppPreferences = initialPrefs;
     const savedUpdates: AppPreferences[] = [];
-    mockInvoke.mockImplementation(async (cmd: string, args?: { prefs?: AppPreferences }) => {
-      switch (cmd) {
-        case "get_host_service_status":
-          return initialStatus;
-        case "get_local_info":
-          return baseLocalInfo;
-        case "get_permissions":
-          return okPermissions;
-        case "list_discovered_peers":
-          return [];
-        case "list_trusted_peers":
-          return [];
-        case "get_preferences":
-          return initialPrefs;
-        case "update_preferences":
-          if (args?.prefs) {
-            savedUpdates.push(args.prefs);
-          }
-          return undefined;
-        default:
-          throw new Error(`unexpected command: ${cmd}`);
+    const sentPatches: PreferencesPatch[] = [];
+    mockInvoke.mockImplementation(
+      async (cmd: string, args?: { prefs?: AppPreferences; patch?: PreferencesPatch }) => {
+        switch (cmd) {
+          case "get_host_service_status":
+            return initialStatus;
+          case "get_local_info":
+            return baseLocalInfo;
+          case "get_permissions":
+            return okPermissions;
+          case "list_discovered_peers":
+            return [];
+          case "list_trusted_peers":
+            return [];
+          case "get_preferences":
+            return serverPrefs;
+          case "patch_preferences":
+            if (args?.patch) {
+              sentPatches.push(args.patch);
+              serverPrefs = { ...serverPrefs, ...args.patch };
+              savedUpdates.push(serverPrefs);
+            }
+            return serverPrefs;
+          case "update_preferences":
+            if (args?.prefs) {
+              serverPrefs = args.prefs;
+              savedUpdates.push(args.prefs);
+            }
+            return undefined;
+          default:
+            throw new Error(`unexpected command: ${cmd}`);
+        }
       }
-    });
+    );
 
     const { container } = mount(<App />);
     await flushAsync();
@@ -834,6 +956,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       allowed_roots: ["/a", "/b"],
       theme: "dark",
     };
+    serverPrefs = remoteUpdatedPrefs;
     await act(async () => {
       emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
         ...initialStatus,
@@ -856,6 +979,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     await clickElement(cmdCtrlSwitch!);
     await flushAsync();
 
+    expect(sentPatches).toEqual([{ map_cmd_to_ctrl: false }]);
     expect(savedUpdates).toHaveLength(1);
     expect(savedUpdates[0]).toMatchObject({
       quic_port: 29000,
@@ -870,6 +994,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       quic_port: 30123,
       allowed_roots: ["/a", "/b", "/c"],
     };
+    serverPrefs = secondRemotePrefs;
     await act(async () => {
       emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
         ...initialStatus,
@@ -886,6 +1011,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     await clickElement(cmdCtrlSwitchAfter!);
     await flushAsync();
 
+    expect(sentPatches).toEqual([{ map_cmd_to_ctrl: false }, { map_cmd_to_ctrl: true }]);
     expect(savedUpdates).toHaveLength(2);
     expect(savedUpdates[1]).toMatchObject({
       quic_port: 30123,
@@ -1099,7 +1225,9 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     };
     const deferredReceivePick = makeDeferredLocal<string | null>();
     const deferredAddRootPick = makeDeferredLocal<string | null>();
+    let serverPrefs: AppPreferences = initialPrefs;
     const savedPrefsPayloads: AppPreferences[] = [];
+    const sentPatches: PreferencesPatch[] = [];
 
     mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       switch (cmd) {
@@ -1114,14 +1242,22 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
         case "list_trusted_peers":
           return [];
         case "get_preferences":
-          return initialPrefs;
+          return serverPrefs;
         case "pick_directory":
           if (args?.title === "选择默认文件接收目录") {
             return deferredReceivePick.promise;
           }
           return deferredAddRootPick.promise;
+        case "patch_preferences": {
+          const patch = args?.patch as PreferencesPatch;
+          sentPatches.push(patch);
+          serverPrefs = { ...serverPrefs, ...patch };
+          savedPrefsPayloads.push(serverPrefs);
+          return serverPrefs;
+        }
         case "update_preferences":
-          savedPrefsPayloads.push(args?.prefs as AppPreferences);
+          serverPrefs = args?.prefs as AppPreferences;
+          savedPrefsPayloads.push(serverPrefs);
           return undefined;
         default:
           throw new Error(`unexpected command: ${cmd}`);
@@ -1151,6 +1287,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     });
 
     // Another client removes "/shared/removed-by-peer" and changes quic_port while picker is open
+    serverPrefs = peerRemovedPrefs;
     await act(async () => {
       emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
         ...connectedStatus,
@@ -1159,12 +1296,13 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     });
     await flushAsync();
 
-    // Now resolve receive-dir picker — outgoing save MUST keep "/shared/removed-by-peer" removed!
+    // Now resolve receive-dir picker — outgoing patch MUST only carry receive_dir and keep "/shared/removed-by-peer" removed!
     await act(async () => {
       deferredReceivePick.resolve("/shared/new-rx");
     });
     await flushAsync();
 
+    expect(sentPatches).toEqual([{ receive_dir: "/shared/new-rx" }]);
     expect(savedPrefsPayloads).toHaveLength(1);
     expect(savedPrefsPayloads[0].receive_dir).toBe("/shared/new-rx");
     expect(savedPrefsPayloads[0].allowed_roots).toEqual(["/shared/keep"]);
@@ -1183,6 +1321,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
       ...savedPrefsPayloads[0],
       allowed_roots: ["/shared/only-latest"],
     };
+    serverPrefs = afterSecondPeerEdit;
     await act(async () => {
       emitMockEvent(HOST_DAEMON_STATE_TOPIC, {
         ...connectedStatus,
@@ -1196,6 +1335,10 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     });
     await flushAsync();
 
+    expect(sentPatches).toEqual([
+      { receive_dir: "/shared/new-rx" },
+      { allowed_roots: ["/shared/only-latest", "/shared/added"] },
+    ]);
     expect(savedPrefsPayloads).toHaveLength(2);
     expect(savedPrefsPayloads[1].allowed_roots).toEqual(["/shared/only-latest", "/shared/added"]);
     expect(savedPrefsPayloads[1].receive_dir).toBe("/shared/new-rx");
@@ -1350,5 +1493,328 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(smoothBtn?.getAttribute("data-active")).toBe("true");
     expect(nativeBtn?.getAttribute("data-active")).toBe("true");
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+  });
+
+  it("f001_preferences_view_patches_only_identity_and_ports_and_preserves_dirty_inputs", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    let serverPrefs: AppPreferences = {
+      ...basePrefs,
+      display_name: "Studio Mac",
+      quic_port: 27890,
+      discovery_port: 27891,
+      target_fps: "Fps60",
+      hud_pinned: false,
+    };
+    const sentPatches: PreferencesPatch[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { patch?: PreferencesPatch }) => {
+      switch (cmd) {
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "get_host_service_status":
+          return {
+            daemon_connected: false,
+            daemon_pid: null,
+            autostart_installed: false,
+            path_mismatch: false,
+            hostd_binary_found: true,
+            hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+            registered_binary_path: null,
+            service_mechanism: "WindowsRegistryRun",
+            pending_approvals: [],
+            active_incoming: null,
+            preferences: null,
+          } satisfies HostServiceStatusDto;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return serverPrefs;
+        case "patch_preferences": {
+          const patch = args?.patch ?? {};
+          sentPatches.push(patch);
+          serverPrefs = { ...serverPrefs, ...patch };
+          return serverPrefs;
+        }
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    const prefsTab = findButtonByText(container, "偏好设置");
+    expect(prefsTab).not.toBeNull();
+    await clickElement(prefsTab!);
+    await flushAsync();
+
+    const inputs = Array.from(container.querySelectorAll<HTMLInputElement>("input"));
+    const displayNameInput = inputs[0];
+    const quicPortInput = inputs[1];
+    expect(displayNameInput).toBeDefined();
+    expect(quicPortInput).toBeDefined();
+    expect(displayNameInput.value).toBe("Studio Mac");
+    expect(quicPortInput.value).toBe("27890");
+
+    // User starts editing display_name and quic_port (unsaved dirty inputs).
+    await setInputValue(displayNameInput, "Unsaved Studio");
+    await setInputValue(quicPortInput, "29111");
+    expect(displayNameInput.value).toBe("Unsaved Studio");
+    expect(quicPortInput.value).toBe("29111");
+
+    // Meanwhile a remote HUD updates target_fps and hud_pinned via PREFERENCES_CHANGED_TOPIC.
+    serverPrefs = {
+      ...serverPrefs,
+      target_fps: "Fps120",
+      hud_pinned: true,
+    };
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, serverPrefs);
+    });
+    await flushAsync();
+
+    // Unrelated preference change syncs immediately while dirty name & port inputs are preserved!
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    expect(displayNameInput.value).toBe("Unsaved Studio");
+    expect(quicPortInput.value).toBe("29111");
+
+    // Clicking "应用更改" must send ONLY { display_name, quic_port, discovery_port } via patch_preferences.
+    const applyBtn = findButtonByText(container, "应用更改");
+    expect(applyBtn).not.toBeNull();
+    await clickElement(applyBtn!);
+    await flushAsync();
+
+    expect(sentPatches).toHaveLength(1);
+    expect(sentPatches[0]).toEqual({
+      display_name: "Unsaved Studio",
+      quic_port: 29111,
+      discovery_port: 27891,
+    });
+    expect(Object.keys(sentPatches[0]).sort()).toEqual([
+      "discovery_port",
+      "display_name",
+      "quic_port",
+    ]);
+    expect(serverPrefs.hud_pinned).toBe(true);
+    expect(serverPrefs.target_fps).toBe("Fps120");
+
+    // After successful save, dirty flags are cleared so subsequent external updates flow into inputs.
+    serverPrefs = {
+      ...serverPrefs,
+      display_name: "External Sync Name",
+      quic_port: 29222,
+    };
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, serverPrefs);
+    });
+    await flushAsync();
+
+    expect(displayNameInput.value).toBe("External Sync Name");
+    expect(quicPortInput.value).toBe("29222");
+  });
+
+  it("f003_remote_session_window_guards_stale_startup_prefs_and_syncs_open_viewers", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    stubViewerGlobals();
+
+    let resolveDeferredStartupPrefs!: (value: AppPreferences) => void;
+    const deferredStartupPrefs = new Promise<AppPreferences>((resolve) => {
+      resolveDeferredStartupPrefs = resolve;
+    });
+    let getPrefsCalls = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { sessionId?: string }) => {
+      switch (cmd) {
+        case "get_session_bridge_info":
+          return {
+            session_id: args?.sessionId ?? "s-1",
+            ws_url: "ws://127.0.0.1:45123",
+            ws_token: "test-token",
+            max_inflight: 4,
+          };
+        case "get_session_snapshot":
+          return makeActiveSessionSnapshot(args?.sessionId ?? "s-1");
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_preferences":
+          getPrefsCalls += 1;
+          if (getPrefsCalls === 1) {
+            return deferredStartupPrefs;
+          }
+          return {
+            ...basePrefs,
+            default_scale_mode: "fit",
+            hud_pinned: false,
+          } satisfies AppPreferences;
+        default:
+          return undefined;
+      }
+    });
+
+    // Mount Viewer 1 whose startup get_preferences stays pending.
+    const viewer1 = mount(<RemoteSessionWindow sessionId="s-viewer-1" />);
+    await flushAsync();
+    expect(mockListeners.get(PREFERENCES_CHANGED_TOPIC)?.size).toBe(1);
+
+    // Emit live PREFERENCES_CHANGED_TOPIC while Viewer 1's startup fetch is still in flight.
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...basePrefs,
+        default_scale_mode: "actual",
+        hud_pinned: true,
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    // Now resolve the older startup get_preferences returning stale fit / hud_pinned: false.
+    await act(async () => {
+      resolveDeferredStartupPrefs({
+        ...basePrefs,
+        default_scale_mode: "fit",
+        hud_pinned: false,
+      });
+    });
+    await flushAsync();
+
+    // Viewer 1 MUST keep 1:1 (actual) and pinned HUD, ignoring the stale startup response.
+    expect(findButtonByText(viewer1.container, "1:1")).not.toBeNull();
+    expect(findButtonByText(viewer1.container, "适应")).toBeNull();
+    expect(viewer1.container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+
+    // Mount a second open viewer starting with fit / unpinned, then verify live sync on PREFERENCES_CHANGED_TOPIC.
+    const viewer2 = mount(<RemoteSessionWindow sessionId="s-viewer-2" />);
+    await flushAsync();
+    expect(findButtonByText(viewer2.container, "适应")).not.toBeNull();
+    expect(viewer2.container.querySelector('button[title="固定顶部工具栏"]')).not.toBeNull();
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...basePrefs,
+        default_scale_mode: "ACTUAL",
+        hud_pinned: true,
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    expect(findButtonByText(viewer2.container, "1:1")).not.toBeNull();
+    expect(viewer2.container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+    expect(findButtonByText(viewer1.container, "1:1")).not.toBeNull();
+    expect(viewer1.container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+  });
+
+  it("f006_remote_session_window_surfaces_persistence_warnings_and_guards_viewer_pref_rollback", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    stubViewerGlobals();
+
+    const pendingPatchRejects: Array<(reason: unknown) => void> = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { sessionId?: string }) => {
+      switch (cmd) {
+        case "get_session_bridge_info":
+          return {
+            session_id: args?.sessionId ?? "s-f006",
+            ws_url: "ws://127.0.0.1:45123",
+            ws_token: "test-token",
+            max_inflight: 4,
+          };
+        case "get_session_snapshot":
+          return makeActiveSessionSnapshot(args?.sessionId ?? "s-f006");
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_preferences":
+          return {
+            ...basePrefs,
+            default_scale_mode: "fit",
+            hud_pinned: false,
+          } satisfies AppPreferences;
+        case "set_quality_mode":
+          return "disk read-only";
+        case "set_clipboard_enabled":
+          return "hostd restarting";
+        case "patch_viewer_preferences":
+          return new Promise<AppPreferences>((_resolve, reject) => {
+            pendingPatchRejects.push(reject);
+          });
+        default:
+          return undefined;
+      }
+    });
+
+    const { container } = mount(<RemoteSessionWindow sessionId="s-f006" />);
+    await flushAsync();
+
+    // 1. set_quality_mode returning a warning string surfaces a persistence warning toast.
+    const qualityTrigger = container.querySelector<HTMLButtonElement>(
+      'button[title="画质、分辨率与帧率"]'
+    );
+    expect(qualityTrigger).not.toBeNull();
+    await clickElement(qualityTrigger!);
+    const smoothBtn = findButtonByText(container, "流畅 (低延迟)");
+    expect(smoothBtn).not.toBeNull();
+    await clickElement(smoothBtn!);
+    await flushAsync();
+    expect(container.textContent).toContain("已应用于当前会话，但保存默认设置失败：disk read-only");
+
+    // 2. set_clipboard_enabled returning a warning string shows persistence warning instead of pure success.
+    const clipboardBtn = container.querySelector<HTMLButtonElement>(
+      'button[title="双向剪贴板同步：已开启"]'
+    );
+    expect(clipboardBtn).not.toBeNull();
+    await clickElement(clipboardBtn!);
+    await flushAsync();
+    expect(container.textContent).toContain(
+      "已应用于当前会话，但保存默认设置失败：hostd restarting"
+    );
+    expect(container.textContent).not.toContain("双向剪贴板同步已暂停");
+
+    // 3. patch_viewer_preferences failure rolls back scaleMode and displays an error toast.
+    const fitBtn = findButtonByText(container, "适应");
+    expect(fitBtn).not.toBeNull();
+    await clickElement(fitBtn!);
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(pendingPatchRejects).toHaveLength(1);
+
+    await act(async () => {
+      pendingPatchRejects[0](new Error("ipc offline"));
+    });
+    await flushAsync();
+
+    expect(container.textContent).toContain("保存视图偏好失败：Error: ipc offline");
+    expect(findButtonByText(container, "适应")).not.toBeNull();
+    expect(findButtonByText(container, "1:1")).toBeNull();
+
+    // 4. If a newer PREFERENCES_CHANGED_TOPIC arrives before patch_viewer_preferences rejects,
+    //    error toast is shown WITHOUT rolling back over the newer event!
+    const fitBtn2 = findButtonByText(container, "适应");
+    expect(fitBtn2).not.toBeNull();
+    await clickElement(fitBtn2!);
+    expect(pendingPatchRejects).toHaveLength(2);
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...basePrefs,
+        default_scale_mode: "actual",
+        hud_pinned: true,
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    await act(async () => {
+      pendingPatchRejects[1](new Error("stale failure"));
+    });
+    await flushAsync();
+
+    expect(container.textContent).toContain("保存视图偏好失败：Error: stale failure");
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(findButtonByText(container, "适应")).toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
   });
 });

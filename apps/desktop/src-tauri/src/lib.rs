@@ -272,6 +272,7 @@ pub fn run() {
             commands::set_accepting_connections,
             commands::get_preferences,
             commands::update_preferences,
+            commands::patch_preferences,
             commands::patch_viewer_preferences,
             commands::connect_discovered_peer,
             commands::connect_manual_peer,

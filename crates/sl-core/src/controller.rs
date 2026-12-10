@@ -1327,6 +1327,15 @@ impl ControllerSession {
         )
     }
 
+    pub fn initial_video_settings(&self) -> Option<(TargetFps, QualityMode, ResolutionPreset)> {
+        self.initial_video_prefs
+            .map(|p| (p.target_fps, p.quality_mode, p.resolution_preset))
+    }
+
+    pub fn clipboard_enabled(&self) -> bool {
+        self.clipboard_enabled.load(Ordering::SeqCst)
+    }
+
     /// Validates wire bounds, authoritative generation geometry, AVCC NAL framing, SPS coded
     /// dimensions, negotiated profile, and mode envelope before admitting `packet` into the bounded
     /// `HwVideoQueue`. Does NOT send `VideoAck`.

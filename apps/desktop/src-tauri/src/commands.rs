@@ -17,7 +17,9 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
 
-use crate::state::{AppState, HostServiceStatusDto, LocalInfoDto, SessionSnapshot};
+use crate::state::{
+    AppState, HostServiceStatusDto, LocalInfoDto, PreferencesPatch, SessionSnapshot,
+};
 use crate::ws_bridge::{BridgeSessionBackend, SessionBridgeInfo};
 use crate::{CORE_EVENT_TOPIC, HOST_DAEMON_STATE_TOPIC, PREFERENCES_CHANGED_TOPIC};
 
@@ -352,6 +354,17 @@ pub async fn update_preferences(
 }
 
 #[tauri::command]
+pub async fn patch_preferences(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: PreferencesPatch,
+) -> Result<AppPreferences, String> {
+    let saved = state.apply_preferences_patch(patch).await?;
+    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
 pub async fn patch_viewer_preferences(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -487,7 +500,7 @@ pub async fn set_quality_mode(
     state: State<'_, AppState>,
     session_id: String,
     mode: QualityMode,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let session = require_session(&state, &session_id)?;
     session
         .set_quality_mode(mode)
@@ -502,12 +515,13 @@ pub async fn set_quality_mode(
     {
         Ok(saved) => {
             let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+            Ok(None)
         }
         Err(err) => {
             warn!(%err, ?mode, "failed to persist quality preference from remote HUD");
+            Ok(Some(err))
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -516,7 +530,7 @@ pub async fn set_resolution_preset(
     state: State<'_, AppState>,
     session_id: String,
     preset: ResolutionPreset,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let session = require_session(&state, &session_id)?;
     session
         .set_resolution_preset(preset)
@@ -531,12 +545,13 @@ pub async fn set_resolution_preset(
     {
         Ok(saved) => {
             let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+            Ok(None)
         }
         Err(err) => {
             warn!(%err, ?preset, "failed to persist resolution preference from remote HUD");
+            Ok(Some(err))
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -545,7 +560,7 @@ pub async fn set_target_fps(
     state: State<'_, AppState>,
     session_id: String,
     fps: TargetFps,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let session = require_session(&state, &session_id)?;
     session
         .set_target_fps(fps)
@@ -560,12 +575,13 @@ pub async fn set_target_fps(
     {
         Ok(saved) => {
             let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+            Ok(None)
         }
         Err(err) => {
             warn!(%err, ?fps, "failed to persist target FPS preference from remote HUD");
+            Ok(Some(err))
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -594,7 +610,7 @@ pub async fn set_clipboard_enabled(
     state: State<'_, AppState>,
     session_id: String,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let session = require_session(&state, &session_id)?;
     session
         .set_clipboard_enabled(enabled)
@@ -609,12 +625,13 @@ pub async fn set_clipboard_enabled(
     {
         Ok(saved) => {
             let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
+            Ok(None)
         }
         Err(err) => {
             warn!(%err, enabled, "failed to persist clipboard preference from remote HUD");
+            Ok(Some(err))
         }
     }
-    Ok(())
 }
 
 #[tauri::command]

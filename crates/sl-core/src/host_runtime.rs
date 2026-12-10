@@ -377,13 +377,19 @@ impl HostDaemonRuntime {
                 "host service is gated by platform permissions".into(),
             ));
         };
-        let mut updated_prefs = {
+        let prev_prefs = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.prefs.clone()
         };
+        let mut updated_prefs = prev_prefs.clone();
         updated_prefs.accepting_connections = accepting;
-        host.set_accepting_connections(accepting).await?;
-        updated_prefs.save(&self.config_dir.join("preferences.json"))?;
+        let prefs_path = self.config_dir.join("preferences.json");
+        updated_prefs.save(&prefs_path)?;
+
+        if let Err(err) = host.set_accepting_connections(accepting).await {
+            let _ = prev_prefs.save(&prefs_path);
+            return Err(err);
+        }
 
         let beacon = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,37 +414,83 @@ impl HostDaemonRuntime {
     pub async fn update_preferences(&self, mut prefs: AppPreferences) -> Result<(), CoreError> {
         prefs.default_scale_mode =
             crate::preferences::normalize_scale_mode(&prefs.default_scale_mode).to_string();
-        let allowed_roots = build_allowed_roots(&prefs)?;
         let host_guard = self.host.lock().await;
-        prefs.save(&self.config_dir.join("preferences.json"))?;
-
-        let (beacon, accepting_changed) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_accepting = st.accepting_connections;
-            let next_accepting = st.host_active && prefs.accepting_connections;
-            st.prefs = prefs.clone();
-            st.accepting_connections = next_accepting;
-            st.beacon.display_name = prefs.display_name.clone();
-            st.beacon.accepting_connections = next_accepting;
-            (st.beacon.clone(), prev_accepting != next_accepting)
+        let (prev_prefs, prev_accepting) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.prefs.clone(), st.accepting_connections)
         };
-        self.push_beacon_update(beacon);
+        let allowed_roots = build_allowed_roots(&prefs)?;
+        let prefs_path = self.config_dir.join("preferences.json");
+        prefs.save(&prefs_path)?;
+
+        let host_active = host_guard.is_some();
+        let next_accepting = host_active && prefs.accepting_connections;
+        let accepting_changed = prev_accepting != next_accepting;
+
+        let display_name_opt =
+            (prefs.display_name != prev_prefs.display_name).then(|| prefs.display_name.clone());
+        let target_fps_opt = (prefs.target_fps != prev_prefs.target_fps).then_some(prefs.target_fps);
+        let quality_opt =
+            (prefs.default_quality != prev_prefs.default_quality).then_some(prefs.default_quality);
+        let resolution_opt = (prefs.default_resolution != prev_prefs.default_resolution)
+            .then_some(prefs.default_resolution);
+        let clipboard_opt = (prefs.clipboard_enabled != prev_prefs.clipboard_enabled)
+            .then_some(prefs.clipboard_enabled);
+        let roots_changed = prefs.allowed_roots != prev_prefs.allowed_roots
+            || prefs.receive_dir != prev_prefs.receive_dir;
+        let allowed_roots_opt = roots_changed.then_some(allowed_roots);
+        let has_live_host_delta = display_name_opt.is_some()
+            || target_fps_opt.is_some()
+            || quality_opt.is_some()
+            || resolution_opt.is_some()
+            || clipboard_opt.is_some()
+            || allowed_roots_opt.is_some();
 
         if let Some(host) = host_guard.as_ref() {
+            let mut applied_accepting = false;
             if accepting_changed {
-                host.set_accepting_connections(prefs.accepting_connections)
-                    .await?;
+                if let Err(err) = host
+                    .set_accepting_connections(prefs.accepting_connections)
+                    .await
+                {
+                    let _ = prev_prefs.save(&prefs_path);
+                    return Err(err);
+                }
+                applied_accepting = true;
             }
-            host.update_live_settings(
-                prefs.display_name,
-                prefs.target_fps,
-                prefs.default_quality,
-                prefs.default_resolution,
-                prefs.clipboard_enabled,
-                Some(allowed_roots),
-            )
-            .await?;
+            if has_live_host_delta {
+                if let Err(err) = host
+                    .update_live_settings(
+                        display_name_opt,
+                        target_fps_opt,
+                        quality_opt,
+                        resolution_opt,
+                        clipboard_opt,
+                        allowed_roots_opt,
+                    )
+                    .await
+                {
+                    if applied_accepting {
+                        let _ = host
+                            .set_accepting_connections(prev_prefs.accepting_connections)
+                            .await;
+                    }
+                    let _ = prev_prefs.save(&prefs_path);
+                    return Err(err);
+                }
+            }
         }
+
+        let beacon = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next_accepting = st.host_active && prefs.accepting_connections;
+            st.beacon.display_name = prefs.display_name.clone();
+            st.beacon.accepting_connections = next_accepting;
+            st.accepting_connections = next_accepting;
+            st.prefs = prefs;
+            st.beacon.clone()
+        };
+        self.push_beacon_update(beacon);
         drop(host_guard);
         Ok(())
     }

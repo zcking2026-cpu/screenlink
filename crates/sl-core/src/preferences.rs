@@ -19,6 +19,14 @@ fn default_scale_mode() -> String {
     "fit".to_string()
 }
 
+fn deserialize_scale_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(normalize_scale_mode(&raw).to_string())
+}
+
 /// Normalizes persisted remote viewport scale mode to `"fit"` or `"actual"`.
 pub fn normalize_scale_mode(raw: &str) -> &'static str {
     if raw.eq_ignore_ascii_case("actual") {
@@ -43,7 +51,10 @@ pub struct AppPreferences {
     pub theme: String,
     #[serde(default = "default_accepting_connections")]
     pub accepting_connections: bool,
-    #[serde(default = "default_scale_mode")]
+    #[serde(
+        default = "default_scale_mode",
+        deserialize_with = "deserialize_scale_mode"
+    )]
     pub default_scale_mode: String,
     #[serde(default)]
     pub hud_pinned: bool,
@@ -249,5 +260,47 @@ mod tests {
         assert_eq!(reloaded.default_scale_mode, "actual");
         assert!(reloaded.hud_pinned);
         assert_eq!(normalize_scale_mode("unexpected"), "fit");
+    }
+
+    #[test]
+    fn load_or_default_normalizes_scale_mode_from_raw_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("preferences.json");
+
+        let actual_json = serde_json::json!({
+            "display_name": "Raw Scale Actual",
+            "quic_port": 27890,
+            "discovery_port": 27891,
+            "target_fps": "Fps60",
+            "default_quality": "Auto",
+            "default_resolution": "Logical1x",
+            "clipboard_enabled": true,
+            "map_cmd_to_ctrl": true,
+            "receive_dir": dir.path().join("rx"),
+            "allowed_roots": [dir.path()],
+            "theme": "system",
+            "default_scale_mode": "ACTUAL"
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&actual_json).unwrap()).unwrap();
+        let loaded_actual = AppPreferences::load_or_default(&path).expect("load ACTUAL scale mode");
+        assert_eq!(loaded_actual.default_scale_mode, "actual");
+
+        let bogus_json = serde_json::json!({
+            "display_name": "Raw Scale Bogus",
+            "quic_port": 27890,
+            "discovery_port": 27891,
+            "target_fps": "Fps60",
+            "default_quality": "Auto",
+            "default_resolution": "Logical1x",
+            "clipboard_enabled": true,
+            "map_cmd_to_ctrl": true,
+            "receive_dir": dir.path().join("rx"),
+            "allowed_roots": [dir.path()],
+            "theme": "system",
+            "default_scale_mode": "bogus"
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&bogus_json).unwrap()).unwrap();
+        let loaded_bogus = AppPreferences::load_or_default(&path).expect("load bogus scale mode");
+        assert_eq!(loaded_bogus.default_scale_mode, "fit");
     }
 }
