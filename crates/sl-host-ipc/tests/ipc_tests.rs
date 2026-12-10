@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -555,9 +556,15 @@ async fn slow_subscriber_triggers_resync_without_blocking_other_clients() {
     const CHUNK_SIZE: u64 = 32;
 
     // Drain Client B concurrently while burst is emitted.
+    let client_b_seen = Arc::new(AtomicU64::new(0));
+    let client_b_resync_seen = Arc::new(AtomicBool::new(false));
+    let client_b_progress = Arc::new(Notify::new());
+    let client_b_seen_task = Arc::clone(&client_b_seen);
+    let client_b_resync_task = Arc::clone(&client_b_resync_seen);
+    let client_b_progress_task = Arc::clone(&client_b_progress);
     let client_b_reader = tokio::spawn(async move {
         let mut critical_seen = 0u64;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while critical_seen < CRITICAL_BURST {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -567,7 +574,14 @@ async fn slow_subscriber_triggers_resync_without_blocking_other_clients() {
                 Ok(Some(HostIpcStreamItem::Event(HostIpcEvent::Core(ev)))) => {
                     if matches!(*ev, CoreEvent::FileDownloadRejected { .. }) {
                         critical_seen += 1;
+                        client_b_seen_task.store(critical_seen, Ordering::Release);
+                        client_b_progress_task.notify_waiters();
                     }
+                }
+                Ok(Some(HostIpcStreamItem::ResyncRequired(_))) => {
+                    client_b_resync_task.store(true, Ordering::Release);
+                    client_b_progress_task.notify_waiters();
+                    break;
                 }
                 Ok(Some(_)) => {}
                 _ => break,
@@ -576,9 +590,10 @@ async fn slow_subscriber_triggers_resync_without_blocking_other_clients() {
         (client_b, critical_seen)
     });
 
-    // Emit noisy TransferProgress(Active) + >300 large critical events in small paced chunks so
-    // an actively-reading Client B drains cleanly without overflowing its 256-slot queue, while
-    // non-reading Client A saturates both its OS socket buffer and its 256-slot server queue.
+    // Emit noisy TransferProgress(Active) + >300 large critical events in flow-paced chunks so
+    // an actively-reading Client B drains cleanly without overflowing its 256-slot queue even on
+    // macOS Unix domain sockets (8 KiB default buffer), while non-reading Client A saturates both
+    // its OS socket buffer and its 256-slot server queue.
     for i in 0..NOISY_BURST {
         ev_tx
             .send(CoreEvent::TransferProgress(TransferProgressEvent {
@@ -606,15 +621,33 @@ async fn slow_subscriber_triggers_resync_without_blocking_other_clients() {
             .await
             .unwrap();
         if (i + 1) % CHUNK_SIZE == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            let expected = i + 1;
+            let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let notified = client_b_progress.notified();
+                let seen = client_b_seen.load(Ordering::Acquire);
+                if seen >= expected || client_b_resync_seen.load(Ordering::Acquire) {
+                    break;
+                }
+                let rem = chunk_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() || tokio::time::timeout(rem, notified).await.is_err() {
+                    panic!(
+                        "healthy client B stalled while slow subscriber A was blocked (saw {seen}, expected >= {expected})"
+                    );
+                }
+            }
         }
     }
 
-    // Client B must receive all critical events promptly without stalling.
+    // Client B must receive all critical events promptly without stalling or resyncing.
     let (client_b, critical_seen) = tokio::time::timeout(Duration::from_secs(5), client_b_reader)
         .await
         .expect("client B reader task timeout")
         .expect("client B reader join");
+    assert!(
+        !client_b_resync_seen.load(Ordering::Acquire),
+        "healthy actively-reading client B must not be forced into ResyncRequired"
+    );
     assert_eq!(
         critical_seen, CRITICAL_BURST,
         "healthy client B must receive all critical events without stalling"

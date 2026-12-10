@@ -1276,14 +1276,13 @@ fn apply_host_core_event_to_snapshot(snap: &mut HostDaemonSnapshot, event: &Core
                 trusted: *trusted,
             });
         }
-        CoreEvent::HostSessionDisconnected { device_id, .. } => {
+        CoreEvent::HostSessionDisconnected { device_id, .. }
             if snap
                 .active_incoming
                 .as_ref()
-                .is_some_and(|active| active.device_id == *device_id)
-            {
-                snap.active_incoming = None;
-            }
+                .is_some_and(|active| active.device_id == *device_id) =>
+        {
+            snap.active_incoming = None;
         }
         CoreEvent::HostPortFallback { requested, actual } => {
             snap.port_fallback = Some(PortFallbackNotice {

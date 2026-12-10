@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,19 +14,24 @@ use screenlink_desktop_lib::ws_bridge::{
     is_allowed_origin, BridgeError, BridgeSessionBackend, WsBridgeConfig, WsBridgeServer,
     MAX_HW_WS_INFLIGHT, MAX_WS_INFLIGHT, WS_TOKEN_SUBPROTOCOL_PREFIX,
 };
+use sl_capture::{MockCapturer, MockCursorCapturer};
+use sl_clipboard::MockClipboard;
 use sl_core::{
-    AppPreferences, ControllerRuntime, ControllerSessionState, CoreEvent, CoreRuntime,
-    HostApprovalDecision, HostConfirmAction, HostDaemonSnapshot,
+    AppPreferences, ControllerRuntime, ControllerRuntimeHooks, ControllerSessionState, CoreEvent,
+    HostApprovalDecision, HostConfirmAction, HostDaemonRuntime, HostDaemonSnapshot,
+    HostRuntimeHooks, SystemClock,
 };
 use sl_host_ipc::client::{HostClientNotification, HostIpcClient};
 use sl_host_ipc::protocol::HostIpcEvent;
 use sl_host_ipc::service::ServiceManager;
+use sl_input::MockInjector;
 use sl_protocol::{
     decode_slhv_packet, encode_slhv_packet, encode_ws_client_packet, AvcProfileSpec,
-    CaptureStatus, HostCapabilities, HostInfo, HwVideoModeCap, HwVideoPacket, MouseButton, OsKind,
-    PermissionReport, PhysicalKeyCode, RejectReason, SessionCloseReason, SessionTelemetry,
-    VideoCodecKind, VideoPipelineKind, WsClientPacket, SLHV_FLAG_GENERATION_CHANGED,
-    SLHV_FLAG_KEYFRAME, SLVF_FLAG_FULL_SNAPSHOT, SLVF_HEADER_BYTES, SLVF_MAGIC,
+    CaptureStatus, DisplayInfo, HostCapabilities, HostInfo, HwVideoModeCap, HwVideoPacket,
+    MouseButton, OsKind, PermissionReport, PhysicalKeyCode, RejectReason, SessionCloseReason,
+    SessionTelemetry, VideoCodecKind, VideoPipelineKind, WsClientPacket,
+    SLHV_FLAG_GENERATION_CHANGED, SLHV_FLAG_KEYFRAME, SLVF_FLAG_FULL_SNAPSHOT, SLVF_HEADER_BYTES,
+    SLVF_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -2178,17 +2184,63 @@ async fn app_state_live_session_snapshot_stays_tile_until_first_idr_ack_then_fli
 
     let mut host_prefs = AppPreferences::for_test(&host_dir);
     host_prefs.display_name = "F008-Host".to_string();
-    let (host_rt, mut host_ev_rx) = CoreRuntime::start(host_dir.clone(), host_prefs)
-        .await
-        .expect("start host CoreRuntime");
+    let (host_rt, mut host_ev_rx) = HostDaemonRuntime::start_with_hooks(
+        host_dir.clone(),
+        host_prefs,
+        HostRuntimeHooks {
+            os_kind: OsKind::current(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            enable_discovery: false,
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            permission_checker: Arc::new(|| PermissionReport {
+                screen_recording_granted: true,
+                accessibility_granted: true,
+                wayland_host_blocked: false,
+                guidance: None,
+            }),
+            host_backend_factory: Arc::new(|| {
+                Ok((
+                    Box::new(MockCapturer::new(vec![DisplayInfo {
+                        id: 0,
+                        name: "Primary".to_string(),
+                        width_px: 256,
+                        height_px: 192,
+                        logical_width: 256,
+                        logical_height: 192,
+                        scale_factor: 1.0,
+                        x: 0,
+                        y: 0,
+                        is_primary: true,
+                        refresh_hz: Some(60),
+                    }])),
+                    Box::new(MockCursorCapturer::new()),
+                    Box::new(MockInjector::new()),
+                    Box::new(MockClipboard::new()),
+                ))
+            }),
+        },
+    )
+    .await
+    .expect("start host HostDaemonRuntime");
     let host_info = host_rt.local_device_info();
     assert!(host_info.host_active && host_info.quic_port > 0);
 
     let mut ctrl_prefs = AppPreferences::for_test(&ctrl_dir);
     ctrl_prefs.display_name = "F008-Ctrl".to_string();
-    let (ctrl_rt, mut ctrl_ev_rx) = ControllerRuntime::start(ctrl_dir.clone(), ctrl_prefs)
-        .await
-        .expect("start ctrl ControllerRuntime");
+    let (ctrl_rt, mut ctrl_ev_rx) = ControllerRuntime::start_with_hooks(
+        ctrl_dir.clone(),
+        ctrl_prefs,
+        ControllerRuntimeHooks {
+            os_kind: OsKind::current(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            shared_link_rate_limit_bps: None,
+            clock: Arc::new(SystemClock::new()),
+            controller_clipboard_factory: Arc::new(|| Box::new(MockClipboard::new())),
+        },
+    )
+    .await
+    .expect("start ctrl ControllerRuntime");
     let ctrl_rt = Arc::new(ctrl_rt);
     let ws_bridge = Arc::new(WsBridgeServer::start().await.expect("start WsBridgeServer"));
     let state = build_test_app_state(
