@@ -219,6 +219,120 @@ async fn auth_rejects_wrong_token_and_wrong_protocol_version() {
         );
     }
 
+    // 3. Mixed-version upgrade protection (F-009):
+    //    (a) New v2 daemon with accepting_connections=false rejects legacy v1 desktop Auth before
+    //        any legacy UpdatePreferences payload (omitting accepting_connections) can reopen admission.
+    //    (b) New v2 client immediately rejects legacy v1 hostd-ipc.json with ProtocolMismatch.
+    runtime
+        .set_accepting_connections(false)
+        .await
+        .expect("disable host admission");
+    assert!(!runtime.local_device_info().accepting_connections);
+    assert!(!runtime.discovery_beacon_snapshot().accepting_connections);
+
+    {
+        let mut stream = connect_raw_endpoint(&meta.endpoint).await;
+        write_ipc_frame(
+            &mut stream,
+            &IpcClientFrame::Auth {
+                protocol_version: 1,
+                auth_token: meta.auth_token.clone(),
+                client_kind: IpcClientKind::DesktopGui,
+                subscribe_events: true,
+            },
+        )
+        .await
+        .expect("send legacy v1 auth");
+
+        // Pipeline a legacy v1 UpdatePreferences frame (missing accepting_connections, changing theme)
+        // to prove the v2 daemon rejects the handshake and never deserializes or commits it.
+        let legacy_update = serde_json::json!({
+            "Request": {
+                "req_id": 1,
+                "request": {
+                    "UpdatePreferences": {
+                        "prefs": {
+                            "display_name": "Legacy V1 Desktop",
+                            "quic_port": 27890,
+                            "discovery_port": 27891,
+                            "target_fps": "Fps60",
+                            "default_quality": "Auto",
+                            "default_resolution": "Logical1x",
+                            "clipboard_enabled": true,
+                            "map_cmd_to_ctrl": true,
+                            "receive_dir": dir.path().join("rx"),
+                            "allowed_roots": [dir.path()],
+                            "theme": "dark"
+                        }
+                    }
+                }
+            }
+        });
+        let _ = write_ipc_frame(&mut stream, &legacy_update).await;
+
+        let reply: IpcServerFrame = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_ipc_frame(&mut stream),
+        )
+        .await
+        .expect("legacy v1 auth reply timeout")
+        .expect("read legacy v1 AuthErr");
+        match reply {
+            IpcServerFrame::AuthErr { reason } => {
+                assert!(
+                    reason.contains("protocol version mismatch"),
+                    "expected protocol version mismatch AuthErr, got: {reason}"
+                );
+            }
+            other => panic!("expected AuthErr for legacy v1 client, got {other:?}"),
+        }
+
+        let next: Result<IpcServerFrame, HostIpcError> = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_ipc_frame(&mut stream),
+        )
+        .await
+        .expect("close timeout");
+        assert!(
+            next.is_err(),
+            "connection must close after legacy v1 AuthErr, got {next:?}"
+        );
+
+        assert!(!runtime.local_device_info().accepting_connections);
+        assert!(!runtime.discovery_beacon_snapshot().accepting_connections);
+        assert_ne!(runtime.get_preferences().theme, "dark");
+        let on_disk = AppPreferences::load_or_default(&dir.path().join("preferences.json"))
+            .expect("reload preferences.json");
+        assert!(!on_disk.accepting_connections);
+        assert_ne!(on_disk.theme, "dark");
+    }
+
+    {
+        let legacy_dir = tempdir().unwrap();
+        let legacy_meta = IpcMetadata {
+            protocol_version: 1,
+            ..meta.clone()
+        };
+        write_ipc_metadata_atomic(&ipc_metadata_path(legacy_dir.path()), &legacy_meta)
+            .expect("write legacy v1 metadata");
+        let err = match HostIpcConnection::connect(legacy_dir.path(), IpcClientKind::DesktopGui, false)
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("v2 client must detect v1 daemon metadata before connecting"),
+        };
+        assert!(
+            matches!(
+                err,
+                HostIpcError::ProtocolMismatch {
+                    expected: IPC_PROTOCOL_VERSION,
+                    actual: 1
+                }
+            ),
+            "expected ProtocolMismatch(expected={IPC_PROTOCOL_VERSION}, actual=1), got {err:?}"
+        );
+    }
+
     assert_eq!(server.gui_subscriber_count(), 0);
     server.shutdown().await;
     runtime.shutdown().await;

@@ -36,6 +36,9 @@ pub fn map_host_ipc_err(err: HostIpcError) -> String {
         HostIpcError::NotRunning | HostIpcError::Disconnected => {
             HOST_DAEMON_OFFLINE_ERR.to_string()
         }
+        HostIpcError::ProtocolMismatch { expected, actual } => format!(
+            "后台监听服务协议版本不匹配（客户端 v{expected}，服务 v{actual}），请重启监听服务后重试"
+        ),
         HostIpcError::Service(msg) => msg,
         other => other.to_string(),
     }
@@ -311,6 +314,7 @@ impl AppState {
         .await
         {
             Ok(Ok((conn, _snap, _pid, _ver))) => Ok(conn),
+            Ok(Err(err @ HostIpcError::ProtocolMismatch { .. })) => Err(map_host_ipc_err(err)),
             Ok(Err(_)) | Err(_) => Err(HOST_DAEMON_STARTING_ERR.to_string()),
         }
     }
@@ -2615,5 +2619,68 @@ mod tests {
         state.shutdown().await;
         ipc_server.shutdown().await;
         host_runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_rejects_v1_daemon_protocol_mismatch_without_overwriting_disk() {
+        let dir = tempdir().expect("create tempdir");
+        let prefs_path = dir.path().join("preferences.json");
+
+        let mut persisted = AppPreferences::for_test(dir.path());
+        persisted.accepting_connections = false;
+        persisted.theme = "system".to_string();
+        persisted.save(&prefs_path).expect("save initial prefs");
+
+        // Simulate an already-running legacy v1 hostd holding hostd.lock and advertising protocol v1.
+        let _lock = acquire_hostd_lock(dir.path()).expect("acquire hostd lock");
+        let legacy_meta = sl_host_ipc::protocol::IpcMetadata {
+            protocol_version: 1,
+            pid: std::process::id(),
+            started_at_unix_ms: 1,
+            endpoint: sl_host_ipc::protocol::IpcEndpoint::Tcp("127.0.0.1:1".to_string()),
+            auth_token: "a".repeat(64),
+            device_id: sl_identity::DeviceIdentity::load_or_generate(dir.path())
+                .expect("identity")
+                .device_id,
+            binary_version: "0.1.0".to_string(),
+        };
+        sl_host_ipc::protocol::write_ipc_metadata_atomic(
+            &ipc_metadata_path(dir.path()),
+            &legacy_meta,
+        )
+        .expect("write legacy v1 ipc metadata");
+
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), persisted.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        let err = state
+            .apply_preferences_patch(PreferencesPatch {
+                theme: Some("dark".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("v2 desktop must reject saving patches against a v1 daemon");
+        assert!(
+            err.contains("协议版本不匹配") && err.contains("v2") && err.contains("v1"),
+            "expected protocol mismatch guidance, got: {err}"
+        );
+
+        let on_disk = AppPreferences::load_or_default(&prefs_path).expect("reload disk prefs");
+        assert!(!on_disk.accepting_connections);
+        assert_eq!(on_disk.theme, "system");
+
+        state.shutdown().await;
     }
 }

@@ -2015,15 +2015,25 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
 
     expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
 
-    // Now resolve the delayed get_local_info so persistPatch finishes with the older saved snapshot (Fps60).
+    // While the First-Host save is still awaiting local-info refresh, the user begins typing a
+    // newer display_name ("Second-Host") and a newer QUIC port ("28900").
+    const inputs = container.querySelectorAll<HTMLInputElement>("input");
+    const portInput = inputs[1];
+    expect(portInput).toBeDefined();
+    await setInputValue(displayNameInput!, "Second-Host");
+    await setInputValue(portInput!, "28900");
+    await flushAsync();
+
+    // Now resolve the delayed get_local_info so persistPatch finishes with the older saved snapshot (Fps60, Renamed-Host).
     await act(async () => {
       resolveDeferredLocalInfo({ ...baseLocalInfo, display_name: "Renamed-Host" });
     });
     await flushAsync();
 
-    // Preferences form MUST keep target_fps=120 and display_name="Renamed-Host", NOT roll back to 60!
+    // Preferences form MUST keep target_fps=120 AND preserve the user's in-flight edits ("Second-Host" / "28900")!
     expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
     expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
-    expect(displayNameInput!.value).toBe("Renamed-Host");
+    expect(displayNameInput!.value).toBe("Second-Host");
+    expect(portInput!.value).toBe("28900");
   });
 });

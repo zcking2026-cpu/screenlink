@@ -95,6 +95,8 @@ export function PreferencesView({
   const incomingPrefsSeqRef = useRef(0);
   const dirtyDisplayNameRef = useRef(false);
   const dirtyQuicPortRef = useRef(false);
+  const displayNameEditSeqRef = useRef(0);
+  const quicPortEditSeqRef = useRef(0);
 
   useEffect(() => {
     if (!prefs) return;
@@ -128,6 +130,8 @@ export function PreferencesView({
     if (savingRef.current) return;
     savingRef.current = true;
     const startPrefsSeq = incomingPrefsSeqRef.current;
+    const startNameEditSeq = displayNameEditSeqRef.current;
+    const startPortEditSeq = quicPortEditSeqRef.current;
     const base = latestPrefsRef.current ?? draft;
     const optimisticMerged: AppPreferences = { ...base, ...patch };
     const optimisticDraft: AppPreferences = {
@@ -160,8 +164,12 @@ export function PreferencesView({
         saved = optimisticMerged;
       }
       if (options?.clearIdentityDirty) {
-        dirtyDisplayNameRef.current = false;
-        dirtyQuicPortRef.current = false;
+        if (displayNameEditSeqRef.current === startNameEditSeq) {
+          dirtyDisplayNameRef.current = false;
+        }
+        if (quicPortEditSeqRef.current === startPortEditSeq) {
+          dirtyQuicPortRef.current = false;
+        }
       }
       const reconciled =
         incomingPrefsSeqRef.current === startPrefsSeq
@@ -169,15 +177,15 @@ export function PreferencesView({
           : reconcileSavedPreferences(base, patch, saved, latestPrefsRef.current ?? saved);
       latestPrefsRef.current = reconciled;
       setDraft((prev) => {
-        const keepName = !options?.clearIdentityDirty && dirtyDisplayNameRef.current;
-        const keepPort = !options?.clearIdentityDirty && dirtyQuicPortRef.current;
+        const keepName = dirtyDisplayNameRef.current;
+        const keepPort = dirtyQuicPortRef.current;
         return {
           ...reconciled,
           display_name: keepName && prev ? prev.display_name : reconciled.display_name,
           quic_port: keepPort && prev ? prev.quic_port : reconciled.quic_port,
         };
       });
-      if (options?.clearIdentityDirty || !dirtyQuicPortRef.current) {
+      if (!dirtyQuicPortRef.current) {
         setQuicPortText(String(reconciled.quic_port));
       }
       setSavedToast(true);
@@ -185,23 +193,23 @@ export function PreferencesView({
     } catch (err) {
       // Roll back draft & theme to the latest authoritative preferences on persistence failure
       const rollback = latestPrefsRef.current ?? base;
+      if (patch.display_name !== undefined && displayNameEditSeqRef.current === startNameEditSeq) {
+        dirtyDisplayNameRef.current = false;
+      }
+      if (patch.quic_port !== undefined && quicPortEditSeqRef.current === startPortEditSeq) {
+        dirtyQuicPortRef.current = false;
+      }
       setDraft((prev) => {
-        const keepName = patch.display_name === undefined && dirtyDisplayNameRef.current;
-        const keepPort = patch.quic_port === undefined && dirtyQuicPortRef.current;
+        const keepName = dirtyDisplayNameRef.current;
+        const keepPort = dirtyQuicPortRef.current;
         return {
           ...rollback,
           display_name: keepName && prev ? prev.display_name : rollback.display_name,
           quic_port: keepPort && prev ? prev.quic_port : rollback.quic_port,
         };
       });
-      if (patch.quic_port !== undefined || !dirtyQuicPortRef.current) {
+      if (!dirtyQuicPortRef.current) {
         setQuicPortText(String(rollback.quic_port));
-      }
-      if (patch.display_name !== undefined) {
-        dirtyDisplayNameRef.current = false;
-      }
-      if (patch.quic_port !== undefined) {
-        dirtyQuicPortRef.current = false;
       }
       const root = document.documentElement;
       if (rollback.theme === "light" || rollback.theme === "dark") {
@@ -688,6 +696,7 @@ export function PreferencesView({
                     type="text"
                     value={draft.display_name}
                     onChange={(e) => {
+                      displayNameEditSeqRef.current += 1;
                       dirtyDisplayNameRef.current = true;
                       const value = e.target.value;
                       setDraft((prev) => (prev ? { ...prev, display_name: value } : prev));
@@ -704,6 +713,7 @@ export function PreferencesView({
                     inputMode="numeric"
                     value={quicPortText}
                     onChange={(e) => {
+                      quicPortEditSeqRef.current += 1;
                       dirtyQuicPortRef.current = true;
                       const digits = e.target.value.replace(/[^0-9]/g, "").slice(0, 5);
                       setQuicPortText(digits);

@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::HostIpcError;
 
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
