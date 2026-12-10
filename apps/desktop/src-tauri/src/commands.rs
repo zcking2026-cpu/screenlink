@@ -178,8 +178,9 @@ pub async fn install_host_service(
     state
         .wait_for_daemon_connected(svc.daemon_pid, SERVICE_RECONNECT_WAIT)
         .await;
-    let dto = state.build_host_service_status_from(svc);
-    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    let dto = state.build_and_emit_host_service_status_from(svc, |dto| {
+        let _ = app.emit(HOST_DAEMON_STATE_TOPIC, dto);
+    });
     Ok(dto)
 }
 
@@ -196,8 +197,9 @@ pub async fn uninstall_host_service(
     state
         .wait_for_daemon_disconnected(SERVICE_RECONNECT_WAIT)
         .await;
-    let dto = state.build_host_service_status_from(svc);
-    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    let dto = state.build_and_emit_host_service_status_from(svc, |dto| {
+        let _ = app.emit(HOST_DAEMON_STATE_TOPIC, dto);
+    });
     Ok(dto)
 }
 
@@ -215,8 +217,9 @@ pub async fn start_host_service(
     state
         .wait_for_daemon_connected(svc.daemon_pid, SERVICE_RECONNECT_WAIT)
         .await;
-    let dto = state.build_host_service_status_from(svc);
-    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    let dto = state.build_and_emit_host_service_status_from(svc, |dto| {
+        let _ = app.emit(HOST_DAEMON_STATE_TOPIC, dto);
+    });
     Ok(dto)
 }
 
@@ -233,8 +236,9 @@ pub async fn stop_host_service(
     state
         .wait_for_daemon_disconnected(SERVICE_RECONNECT_WAIT)
         .await;
-    let dto = state.build_host_service_status_from(svc);
-    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    let dto = state.build_and_emit_host_service_status_from(svc, |dto| {
+        let _ = app.emit(HOST_DAEMON_STATE_TOPIC, dto);
+    });
     Ok(dto)
 }
 
@@ -252,8 +256,9 @@ pub async fn restart_host_service(
     state
         .wait_for_daemon_connected(svc.daemon_pid, SERVICE_RECONNECT_WAIT)
         .await;
-    let dto = state.build_host_service_status_from(svc);
-    let _ = app.emit(HOST_DAEMON_STATE_TOPIC, &dto);
+    let dto = state.build_and_emit_host_service_status_from(svc, |dto| {
+        let _ = app.emit(HOST_DAEMON_STATE_TOPIC, dto);
+    });
     Ok(dto)
 }
 
@@ -326,14 +331,10 @@ pub async fn disconnect_active_host_session(state: State<'_, AppState>) -> Resul
 
 #[tauri::command]
 pub async fn set_accepting_connections(
-    app: AppHandle,
     state: State<'_, AppState>,
     accepting: bool,
 ) -> Result<(), String> {
-    state.set_accepting_connections(accepting).await?;
-    let updated = state.get_preferences();
-    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &updated);
-    Ok(())
+    state.set_accepting_connections(accepting).await
 }
 
 #[tauri::command]
@@ -347,9 +348,11 @@ pub async fn update_preferences(
     state: State<'_, AppState>,
     prefs: AppPreferences,
 ) -> Result<(), String> {
-    state.update_preferences(prefs).await?;
-    let updated = state.get_preferences();
-    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &updated);
+    state
+        .update_preferences_and_emit(prefs, |saved| {
+            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, saved);
+        })
+        .await?;
     Ok(())
 }
 
@@ -359,9 +362,11 @@ pub async fn patch_preferences(
     state: State<'_, AppState>,
     patch: PreferencesPatch,
 ) -> Result<AppPreferences, String> {
-    let saved = state.apply_preferences_patch(patch).await?;
-    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
-    Ok(saved)
+    state
+        .apply_preferences_patch_and_emit(patch, |saved| {
+            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, saved);
+        })
+        .await
 }
 
 #[tauri::command]
@@ -371,15 +376,18 @@ pub async fn patch_viewer_preferences(
     default_scale_mode: Option<String>,
     hud_pinned: Option<bool>,
 ) -> Result<AppPreferences, String> {
-    let saved = state
-        .apply_preferences_patch(PreferencesPatch {
-            default_scale_mode,
-            hud_pinned,
-            ..Default::default()
-        })
-        .await?;
-    let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
-    Ok(saved)
+    state
+        .apply_preferences_patch_and_emit(
+            PreferencesPatch {
+                default_scale_mode,
+                hud_pinned,
+                ..Default::default()
+            },
+            |saved| {
+                let _ = app.emit(PREFERENCES_CHANGED_TOPIC, saved);
+            },
+        )
+        .await
 }
 
 // --- Controller Session Commands ---
@@ -505,16 +513,18 @@ pub async fn set_quality_mode(
         .map_err(|e| e.to_string())?;
     state.update_session_quality(&session_id, mode);
     match state
-        .apply_preferences_patch(PreferencesPatch {
-            default_quality: Some(mode),
-            ..Default::default()
-        })
+        .apply_preferences_patch_and_emit(
+            PreferencesPatch {
+                default_quality: Some(mode),
+                ..Default::default()
+            },
+            |saved| {
+                let _ = app.emit(PREFERENCES_CHANGED_TOPIC, saved);
+            },
+        )
         .await
     {
-        Ok(saved) => {
-            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
-            Ok(None)
-        }
+        Ok(_) => Ok(None),
         Err(err) => {
             warn!(%err, ?mode, "failed to persist quality preference from remote HUD");
             Ok(Some(err))
@@ -536,16 +546,18 @@ pub async fn set_resolution_preset(
         .map_err(|e| e.to_string())?;
     state.update_session_resolution(&session_id, preset);
     match state
-        .apply_preferences_patch(PreferencesPatch {
-            default_resolution: Some(preset),
-            ..Default::default()
-        })
+        .apply_preferences_patch_and_emit(
+            PreferencesPatch {
+                default_resolution: Some(preset),
+                ..Default::default()
+            },
+            |saved| {
+                let _ = app.emit(PREFERENCES_CHANGED_TOPIC, saved);
+            },
+        )
         .await
     {
-        Ok(saved) => {
-            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
-            Ok(None)
-        }
+        Ok(_) => Ok(None),
         Err(err) => {
             warn!(%err, ?preset, "failed to persist resolution preference from remote HUD");
             Ok(Some(err))
@@ -567,16 +579,18 @@ pub async fn set_target_fps(
         .map_err(|e| e.to_string())?;
     state.update_session_target_fps(&session_id, fps);
     match state
-        .apply_preferences_patch(PreferencesPatch {
-            target_fps: Some(fps),
-            ..Default::default()
-        })
+        .apply_preferences_patch_and_emit(
+            PreferencesPatch {
+                target_fps: Some(fps),
+                ..Default::default()
+            },
+            |saved| {
+                let _ = app.emit(PREFERENCES_CHANGED_TOPIC, saved);
+            },
+        )
         .await
     {
-        Ok(saved) => {
-            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
-            Ok(None)
-        }
+        Ok(_) => Ok(None),
         Err(err) => {
             warn!(%err, ?fps, "failed to persist target FPS preference from remote HUD");
             Ok(Some(err))
@@ -618,16 +632,18 @@ pub async fn set_clipboard_enabled(
         .map_err(|e| e.to_string())?;
     state.update_session_clipboard(&session_id, enabled);
     match state
-        .apply_preferences_patch(PreferencesPatch {
-            clipboard_enabled: Some(enabled),
-            ..Default::default()
-        })
+        .apply_preferences_patch_and_emit(
+            PreferencesPatch {
+                clipboard_enabled: Some(enabled),
+                ..Default::default()
+            },
+            |saved| {
+                let _ = app.emit(PREFERENCES_CHANGED_TOPIC, saved);
+            },
+        )
         .await
     {
-        Ok(saved) => {
-            let _ = app.emit(PREFERENCES_CHANGED_TOPIC, &saved);
-            Ok(None)
-        }
+        Ok(_) => Ok(None),
         Err(err) => {
             warn!(%err, enabled, "failed to persist clipboard preference from remote HUD");
             Ok(Some(err))

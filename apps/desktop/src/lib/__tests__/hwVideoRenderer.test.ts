@@ -1399,6 +1399,7 @@ describe("Batch 3 F-009 — SessionLiveSettingsCoordinator probe invalidation & 
       getSessionContext: () => ({
         disposed: false,
         terminal: false,
+        sessionSettingsHydrated: true,
         hwFallbackDisabled: false,
         hostSupportsH264: true,
         displays: [highRefreshDisplay],
@@ -1482,6 +1483,7 @@ describe("Batch 3 F-009 — SessionLiveSettingsCoordinator probe invalidation & 
       getSessionContext: () => ({
         disposed: false,
         terminal: false,
+        sessionSettingsHydrated: true,
         hwFallbackDisabled: false,
         hostSupportsH264: true,
         displays: [highRefreshDisplay, secondary4kDisplay],
@@ -1569,6 +1571,56 @@ describe("Batch 3 F-009 — SessionLiveSettingsCoordinator probe invalidation & 
       { max_width: 2560, max_height: 1440, max_fps: 120 },
     ]);
     expect(setTargetFps).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks negotiateEnvelope and all live setting probes while sessionSettingsHydrated is false", async () => {
+    const probeCapabilities = vi.fn(async (): Promise<WebCodecsCapabilityProbeResult> => ({
+      supported: true,
+      acceptedProfiles: [{ profile_idc: 0x64, constraint_flags: 0x00, max_level_idc: 51 }],
+      supportedModes: [{ max_width: 2560, max_height: 1440, max_fps: 60 }],
+    }));
+    const negotiateVideoCodec = vi.fn(async () => {});
+    const switchDisplay = vi.fn(async () => {});
+    const setResolutionPreset = vi.fn(async () => {});
+    const setTargetFps = vi.fn(async () => {});
+
+    let hydrated = false;
+    const coordinator = new SessionLiveSettingsCoordinator({
+      getSessionContext: () => ({
+        disposed: false,
+        terminal: false,
+        sessionSettingsHydrated: hydrated,
+        hwFallbackDisabled: false,
+        hostSupportsH264: true,
+        displays: [highRefreshDisplay, secondary4kDisplay],
+        maxTextureSize: 4096,
+        requestedDisplayId: 1,
+        resolutionPreset: "Logical1x",
+        targetFps: "Fps60",
+      }),
+      probeCapabilities,
+      negotiateVideoCodec,
+      switchDisplay,
+      setResolutionPreset,
+      setTargetFps,
+    });
+
+    await coordinator.negotiateEnvelope();
+    expect(await coordinator.applySwitchDisplay(2)).toBe(false);
+    expect(await coordinator.applyResolutionPreset("Cap1080p")).toBe(false);
+    expect(await coordinator.applyTargetFps("Fps120")).toBe(false);
+    expect(probeCapabilities).not.toHaveBeenCalled();
+    expect(negotiateVideoCodec).not.toHaveBeenCalled();
+    expect(switchDisplay).not.toHaveBeenCalled();
+    expect(setResolutionPreset).not.toHaveBeenCalled();
+    expect(setTargetFps).not.toHaveBeenCalled();
+
+    hydrated = true;
+    await coordinator.negotiateEnvelope();
+    expect(probeCapabilities).toHaveBeenCalledTimes(1);
+    expect(negotiateVideoCodec).toHaveBeenCalledTimes(1);
+    expect(await coordinator.applySwitchDisplay(2)).toBe(true);
+    expect(switchDisplay).toHaveBeenCalledWith(2);
   });
 });
 

@@ -62,6 +62,7 @@ impl HostRuntimeHooks {
 
 struct HostDaemonState {
     prefs: AppPreferences,
+    preferences_revision: u64,
     permission_report: PermissionReport,
     effective_quic_port: u16,
     effective_discovery_port: u16,
@@ -79,6 +80,7 @@ struct CachedHostNotices {
 /// Standalone persistent Host daemon runtime encapsulating [`HostService`], active LAN discovery,
 /// platform permission gating, live preferences, and cached host notices for full-state snapshots.
 pub struct HostDaemonRuntime {
+    daemon_instance_id: u64,
     config_dir: PathBuf,
     identity: DeviceIdentity,
     discovery: Mutex<Option<LanDiscoveryService>>,
@@ -187,13 +189,16 @@ impl HostDaemonRuntime {
             }
         });
 
+        let daemon_instance_id = rand::random::<u64>().max(1);
         let runtime = Self {
+            daemon_instance_id,
             config_dir,
             identity,
             discovery: Mutex::new(discovery_opt),
             host: tokio::sync::Mutex::new(host_opt),
             state: Mutex::new(HostDaemonState {
                 prefs,
+                preferences_revision: 1,
                 permission_report: perm_report,
                 effective_quic_port,
                 effective_discovery_port,
@@ -208,6 +213,10 @@ impl HostDaemonRuntime {
         };
 
         Ok((runtime, event_rx))
+    }
+
+    pub fn daemon_instance_id(&self) -> u64 {
+        self.daemon_instance_id
     }
 
     pub fn local_device_info(&self) -> LocalDeviceInfo {
@@ -396,6 +405,7 @@ impl HostDaemonRuntime {
             st.prefs.accepting_connections = accepting;
             st.accepting_connections = accepting;
             st.beacon.accepting_connections = accepting;
+            st.preferences_revision = st.preferences_revision.saturating_add(1);
             st.beacon.clone()
         };
         self.push_beacon_update(beacon);
@@ -415,7 +425,7 @@ impl HostDaemonRuntime {
         &self,
         host_guard: &tokio::sync::MutexGuard<'_, Option<HostService>>,
         mut prefs: AppPreferences,
-    ) -> Result<AppPreferences, CoreError> {
+    ) -> Result<(AppPreferences, u64, u64), CoreError> {
         prefs.default_scale_mode =
             crate::preferences::normalize_scale_mode(&prefs.default_scale_mode).to_string();
         let (prev_prefs, prev_accepting) = {
@@ -484,30 +494,37 @@ impl HostDaemonRuntime {
             }
         }
 
-        let beacon = {
+        let (beacon, revision) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let next_accepting = st.host_active && prefs.accepting_connections;
             st.beacon.display_name = prefs.display_name.clone();
             st.beacon.accepting_connections = next_accepting;
             st.accepting_connections = next_accepting;
             st.prefs = prefs.clone();
-            st.beacon.clone()
+            st.preferences_revision = st.preferences_revision.saturating_add(1);
+            (st.beacon.clone(), st.preferences_revision)
         };
         self.push_beacon_update(beacon);
-        Ok(prefs)
+        Ok((prefs, self.daemon_instance_id, revision))
     }
 
-    pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), CoreError> {
+    pub async fn update_preferences_versioned(
+        &self,
+        prefs: AppPreferences,
+    ) -> Result<(AppPreferences, u64, u64), CoreError> {
         let host_guard = self.host.lock().await;
         self.apply_preferences_under_host_guard(&host_guard, prefs)
             .await
-            .map(|_| ())
     }
 
-    pub async fn patch_preferences(
+    pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), CoreError> {
+        self.update_preferences_versioned(prefs).await.map(|_| ())
+    }
+
+    pub async fn patch_preferences_versioned(
         &self,
         patch: PreferencesPatch,
-    ) -> Result<AppPreferences, CoreError> {
+    ) -> Result<(AppPreferences, u64, u64), CoreError> {
         let host_guard = self.host.lock().await;
         let mut prefs = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,6 +533,15 @@ impl HostDaemonRuntime {
         prefs.apply_patch(patch);
         self.apply_preferences_under_host_guard(&host_guard, prefs)
             .await
+    }
+
+    pub async fn patch_preferences(
+        &self,
+        patch: PreferencesPatch,
+    ) -> Result<AppPreferences, CoreError> {
+        self.patch_preferences_versioned(patch)
+            .await
+            .map(|(prefs, _, _)| prefs)
     }
 
     /// Return a complete point-in-time snapshot of the Host daemon state for late-attaching
@@ -529,12 +555,13 @@ impl HostDaemonRuntime {
                 (None, Vec::new(), self.load_trusted_peers_from_disk())
             };
 
-        let (local_info, permissions, preferences) = {
+        let (local_info, permissions, preferences, preferences_revision) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 self.build_local_device_info(&st),
                 st.permission_report.clone(),
                 st.prefs.clone(),
+                st.preferences_revision,
             )
         };
         let notices = self
@@ -545,6 +572,8 @@ impl HostDaemonRuntime {
         drop(host_guard);
 
         HostDaemonSnapshot {
+            daemon_instance_id: self.daemon_instance_id,
+            preferences_revision,
             local_info,
             permissions,
             preferences,

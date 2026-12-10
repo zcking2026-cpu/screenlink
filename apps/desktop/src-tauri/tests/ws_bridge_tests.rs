@@ -942,6 +942,8 @@ async fn regression_closed_detach_no_orphan_no_zombie_resurrection_dup_origin_an
         daemon_pid: std::process::id(),
         binary_version: "0.1.0".to_string(),
         snapshot: Box::new(HostDaemonSnapshot {
+            daemon_instance_id: 1,
+            preferences_revision: 1,
             local_info: local_device,
             permissions: PermissionReport {
                 screen_recording_granted: true,

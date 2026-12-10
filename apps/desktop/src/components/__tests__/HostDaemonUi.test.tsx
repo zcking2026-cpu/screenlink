@@ -1584,7 +1584,7 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(displayNameInput.value).toBe("Unsaved Studio");
     expect(quicPortInput.value).toBe("29111");
 
-    // Clicking "应用更改" must send ONLY { display_name, quic_port, discovery_port } via patch_preferences.
+    // Clicking "应用更改" must send ONLY { display_name, quic_port } (never discovery_port) via patch_preferences.
     const applyBtn = findButtonByText(container, "应用更改");
     expect(applyBtn).not.toBeNull();
     await clickElement(applyBtn!);
@@ -1594,13 +1594,8 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(sentPatches[0]).toEqual({
       display_name: "Unsaved Studio",
       quic_port: 29111,
-      discovery_port: 27891,
     });
-    expect(Object.keys(sentPatches[0]).sort()).toEqual([
-      "discovery_port",
-      "display_name",
-      "quic_port",
-    ]);
+    expect(Object.keys(sentPatches[0]).sort()).toEqual(["display_name", "quic_port"]);
     expect(serverPrefs.hud_pinned).toBe(true);
     expect(serverPrefs.target_fps).toBe("Fps120");
 
@@ -2035,5 +2030,640 @@ describe("HostDaemon UI — Sidebar & PreferencesView", () => {
     expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("false");
     expect(displayNameInput!.value).toBe("Second-Host");
     expect(portInput!.value).toBe("28900");
+  });
+
+  it("f004_preferences_view_keeps_equal_valued_newer_restore_event_over_stale_save_and_preserves_mid_save_edits", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    const studioPrefs: AppPreferences = {
+      ...basePrefs,
+      display_name: "Studio",
+      quic_port: 27890,
+      target_fps: "Fps60",
+    };
+
+    const pendingPatchResolves: Array<(value: AppPreferences) => void> = [];
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_local_info":
+          return { ...baseLocalInfo, display_name: "Studio" };
+        case "get_permissions":
+          return okPermissions;
+        case "get_host_service_status":
+          return {
+            daemon_connected: false,
+            daemon_pid: null,
+            autostart_installed: false,
+            path_mismatch: false,
+            hostd_binary_found: true,
+            hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+            registered_binary_path: null,
+            service_mechanism: "WindowsRegistryRun",
+            pending_approvals: [],
+            active_incoming: null,
+            preferences: null,
+          } satisfies HostServiceStatusDto;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return studioPrefs;
+        case "patch_preferences":
+          return new Promise<AppPreferences>((resolve) => {
+            pendingPatchResolves.push(resolve);
+          });
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    await clickElement(findButtonByText(container, "偏好设置")!);
+    await flushAsync();
+
+    const inputs = container.querySelectorAll<HTMLInputElement>("input");
+    const displayNameInput = inputs[0];
+    const quicPortInput = inputs[1];
+    expect(displayNameInput.value).toBe("Studio");
+
+    // Case 1: Rename "Studio" -> "Office" (pending), newer PREFERENCES_CHANGED_TOPIC restores "Studio" (equal to prior state!),
+    // then older save resolves with "Office" -> form MUST settle to "Studio", NOT "Office"!
+    await setInputValue(displayNameInput, "Office");
+    await clickElement(findButtonByText(container, "应用更改")!);
+    await flushAsync();
+    expect(pendingPatchResolves).toHaveLength(1);
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, { ...studioPrefs });
+    });
+    await flushAsync();
+
+    await act(async () => {
+      pendingPatchResolves[0]({ ...studioPrefs, display_name: "Office" });
+    });
+    await flushAsync();
+
+    expect(displayNameInput.value).toBe("Studio");
+
+    // Case 2: Same Studio -> Office race, but user types a mid-save edit before the save resolves ->
+    // newer event still wins for authoritative base while mid-save typed edits remain preserved!
+    await setInputValue(displayNameInput, "Office");
+    await clickElement(findButtonByText(container, "应用更改")!);
+    await flushAsync();
+    expect(pendingPatchResolves).toHaveLength(2);
+
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, { ...studioPrefs, target_fps: "Fps120" });
+    });
+    await flushAsync();
+
+    await setInputValue(displayNameInput, "MidSave Draft");
+    await setInputValue(quicPortInput, "29456");
+
+    await act(async () => {
+      pendingPatchResolves[1]({ ...studioPrefs, display_name: "Office", target_fps: "Fps60" });
+    });
+    await flushAsync();
+
+    expect(displayNameInput.value).toBe("MidSave Draft");
+    expect(quicPortInput.value).toBe("29456");
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+  });
+
+  it("f007_preferences_view_patches_only_dirty_quic_port_without_clobbering_concurrent_rename_or_discovery_port", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+
+    let serverPrefs: AppPreferences = {
+      ...basePrefs,
+      display_name: "Initial Studio",
+      quic_port: 27890,
+      discovery_port: 27891,
+    };
+    const sentPatches: PreferencesPatch[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { patch?: PreferencesPatch }) => {
+      switch (cmd) {
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_permissions":
+          return okPermissions;
+        case "get_host_service_status":
+          return {
+            daemon_connected: false,
+            daemon_pid: null,
+            autostart_installed: false,
+            path_mismatch: false,
+            hostd_binary_found: true,
+            hostd_binary_path: "/usr/local/bin/screenlink-hostd",
+            registered_binary_path: null,
+            service_mechanism: "WindowsRegistryRun",
+            pending_approvals: [],
+            active_incoming: null,
+            preferences: null,
+          } satisfies HostServiceStatusDto;
+        case "list_discovered_peers":
+          return [];
+        case "list_trusted_peers":
+          return [];
+        case "get_preferences":
+          return serverPrefs;
+        case "patch_preferences": {
+          const patch = args?.patch ?? {};
+          sentPatches.push(patch);
+          serverPrefs = { ...serverPrefs, ...patch };
+          return serverPrefs;
+        }
+        default:
+          throw new Error(`unexpected command: ${cmd}`);
+      }
+    });
+
+    const { container } = mount(<App />);
+    await flushAsync();
+
+    await clickElement(findButtonByText(container, "偏好设置")!);
+    await flushAsync();
+
+    const inputs = container.querySelectorAll<HTMLInputElement>("input");
+    const displayNameInput = inputs[0];
+    const quicPortInput = inputs[1];
+    const applyBtn = findButtonByText(container, "应用更改")!;
+
+    // Clicking apply when neither field is dirty must be a no-op.
+    await clickElement(applyBtn);
+    await flushAsync();
+    expect(sentPatches).toHaveLength(0);
+
+    // Edit ONLY quic_port, leaving display_name untouched.
+    await setInputValue(quicPortInput, "29333");
+
+    // Simulate a concurrent external rename + discovery_port change on server BEFORE save lands.
+    serverPrefs = {
+      ...serverPrefs,
+      display_name: "Externally Renamed Host",
+      discovery_port: 28000,
+    };
+
+    await clickElement(applyBtn);
+    await flushAsync();
+
+    expect(sentPatches).toEqual([{ quic_port: 29333 }]);
+    expect(Object.keys(sentPatches[0])).toEqual(["quic_port"]);
+    expect(serverPrefs.display_name).toBe("Externally Renamed Host");
+    expect(serverPrefs.discovery_port).toBe(28000);
+    expect(displayNameInput.value).toBe("Externally Renamed Host");
+    expect(quicPortInput.value).toBe("29333");
+  });
+
+  it("f003_viewer_preserves_pending_scale_and_pin_toggles_on_unrelated_preferences_changed_events", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    stubViewerGlobals();
+
+    const pendingViewerPatches: Array<{
+      patch: Record<string, unknown>;
+      resolve: (value: AppPreferences) => void;
+    }> = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "get_session_bridge_info":
+          return {
+            session_id: String(args?.sessionId ?? "s-f003-unrelated"),
+            ws_url: "ws://127.0.0.1:45123",
+            ws_token: "test-token",
+            max_inflight: 4,
+          };
+        case "get_session_snapshot":
+          return makeActiveSessionSnapshot(String(args?.sessionId ?? "s-f003-unrelated"));
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_preferences":
+          return {
+            ...basePrefs,
+            default_scale_mode: "fit",
+            hud_pinned: false,
+            theme: "light",
+          } satisfies AppPreferences;
+        case "patch_viewer_preferences":
+          return new Promise<AppPreferences>((resolve) => {
+            pendingViewerPatches.push({ patch: args ?? {}, resolve });
+          });
+        default:
+          return undefined;
+      }
+    });
+
+    const { container } = mount(<RemoteSessionWindow sessionId="s-f003-unrelated" />);
+    await flushAsync();
+
+    // Start both scale (fit -> actual) and pin (false -> true) toggles and keep both pending.
+    const fitBtn = findButtonByText(container, "适应");
+    const pinBtn = container.querySelector<HTMLButtonElement>('button[title="固定顶部工具栏"]');
+    expect(fitBtn).not.toBeNull();
+    expect(pinBtn).not.toBeNull();
+    await clickElement(fitBtn!);
+    await clickElement(pinBtn!);
+    expect(pendingViewerPatches).toHaveLength(2);
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+
+    // Deliver an unrelated PREFERENCES_CHANGED_TOPIC (theme & display_name changed, scale/pin unchanged from confirmed).
+    await act(async () => {
+      emitMockEvent(PREFERENCES_CHANGED_TOPIC, {
+        ...basePrefs,
+        display_name: "Other",
+        theme: "dark",
+        default_scale_mode: "fit",
+        hud_pinned: false,
+      } satisfies AppPreferences);
+    });
+    await flushAsync();
+
+    // Pending scale and pin toggles MUST NOT be clobbered!
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(findButtonByText(container, "适应")).toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+    expect(container.querySelector('button[title="固定顶部工具栏"]')).toBeNull();
+
+    // Resolving both pending patches confirms the new values cleanly.
+    await act(async () => {
+      pendingViewerPatches[0].resolve({
+        ...basePrefs,
+        display_name: "Other",
+        theme: "dark",
+        default_scale_mode: "actual",
+        hud_pinned: false,
+      });
+      pendingViewerPatches[1].resolve({
+        ...basePrefs,
+        display_name: "Other",
+        theme: "dark",
+        default_scale_mode: "actual",
+        hud_pinned: true,
+      });
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "1:1")).not.toBeNull();
+    expect(container.querySelector('button[title="取消固定工具栏"]')).not.toBeNull();
+  });
+
+  it("f005_viewer_gates_probes_and_hud_controls_until_session_snapshot_hydration_succeeds_after_retry", async () => {
+    vi.useFakeTimers();
+    try {
+      (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+      stubViewerGlobals();
+
+      class FakeVideoDecoder {
+        static isConfigSupported = vi.fn(async () => ({ supported: true }));
+        state = "configured";
+        decodeQueueSize = 0;
+        ondequeue: (() => void) | null = null;
+        configure(): void {}
+        decode(): void {}
+        close(): void {}
+      }
+      class FakeEncodedVideoChunk {}
+      vi.stubGlobal("VideoDecoder", FakeVideoDecoder);
+      vi.stubGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+
+      const display16x10 = {
+        id: 1,
+        name: "Studio 16:10",
+        width_px: 2560,
+        height_px: 1600,
+        logical_width: 1280,
+        logical_height: 800,
+        scale_factor: 2,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        refresh_hz: 120,
+      };
+      const secondaryDisplay = {
+        id: 2,
+        name: "External",
+        width_px: 1920,
+        height_px: 1080,
+        logical_width: 1920,
+        logical_height: 1080,
+        scale_factor: 1,
+        x: 2560,
+        y: 0,
+        is_primary: false,
+        refresh_hz: 60,
+      };
+
+      const hydratedSnap: SessionSnapshot = {
+        ...makeActiveSessionSnapshot("s-f005"),
+        capabilities: {
+          supported_shortcuts: [],
+          supports_cursor_shape: true,
+          supports_unicode_text: true,
+          supported_hw_codecs: ["H264"],
+        },
+        displays: [display16x10, secondaryDisplay],
+        resolution_preset: "Cap1080p",
+        target_fps: "Fps120",
+        quality_mode: "Smooth",
+        clipboard_enabled: false,
+      };
+
+      let snapshotAttempts = 0;
+      const negotiateCalls: Array<{
+        preferredCodec: unknown;
+        supportedModes: Array<{ max_width: number; max_height: number; max_fps: number }>;
+      }> = [];
+      const blockedControlCalls: string[] = [];
+
+      mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+        switch (cmd) {
+          case "get_session_bridge_info":
+            return {
+              session_id: "s-f005",
+              ws_url: "ws://127.0.0.1:45123",
+              ws_token: "test-token",
+              max_inflight: 4,
+            };
+          case "get_session_snapshot":
+            snapshotAttempts += 1;
+            if (snapshotAttempts === 1) {
+              throw new Error("transient snapshot busy");
+            }
+            return hydratedSnap;
+          case "get_local_info":
+            return baseLocalInfo;
+          case "get_preferences":
+            return basePrefs;
+          case "negotiate_video_codec":
+            negotiateCalls.push({
+              preferredCodec: args?.preferredCodec,
+              supportedModes: (args?.supportedModes ?? []) as Array<{
+                max_width: number;
+                max_height: number;
+                max_fps: number;
+              }>,
+            });
+            return undefined;
+          case "switch_display":
+          case "set_quality_mode":
+          case "set_resolution_preset":
+          case "set_target_fps":
+          case "set_clipboard_enabled":
+            blockedControlCalls.push(cmd);
+            return null;
+          default:
+            return undefined;
+        }
+      });
+
+      const { container } = mount(<RemoteSessionWindow sessionId="s-f005" />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(snapshotAttempts).toBe(1);
+
+      // Deliver ControllerSessionActivated immediately while attempt 1 failed and retry is waiting.
+      await act(async () => {
+        emitMockEvent(CORE_EVENT_TOPIC, {
+          ControllerSessionActivated: {
+            session_id: "s-f005",
+            host_info: hydratedSnap.host_info!,
+            capabilities: hydratedSnap.capabilities!,
+            displays: hydratedSnap.displays,
+            trusted: true,
+          },
+        } satisfies CoreEvent);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // No negotiate_video_codec call may fire before snapshot hydration succeeds!
+      expect(negotiateCalls).toHaveLength(0);
+
+      // HUD display, quality/resolution/FPS, and clipboard controls MUST be disabled/gated while unhydrated.
+      const displayTrigger = container.querySelector<HTMLButtonElement>(
+        'button[title="切换远端显示器"]'
+      );
+      const qualityTrigger = container.querySelector<HTMLButtonElement>(
+        'button[title="画质、分辨率与帧率"]'
+      );
+      const clipboardBtn = container.querySelector<HTMLButtonElement>(
+        'button[title^="双向剪贴板同步"]'
+      );
+      expect(displayTrigger?.disabled).toBe(true);
+      expect(qualityTrigger?.disabled).toBe(true);
+      expect(clipboardBtn?.disabled).toBe(true);
+      await clickElement(displayTrigger!);
+      await clickElement(qualityTrigger!);
+      await clickElement(clipboardBtn!);
+      expect(blockedControlCalls).toHaveLength(0);
+
+      // Advance retry timer so attempt 2 succeeds with Cap1080p + Fps120.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(snapshotAttempts).toBe(2);
+      expect(displayTrigger?.disabled).toBe(false);
+      expect(qualityTrigger?.disabled).toBe(false);
+      expect(clipboardBtn?.disabled).toBe(false);
+
+      // Now negotiate_video_codec MUST have been called with the hydrated Cap1080p (1920x1200) @ Fps120 mode!
+      expect(negotiateCalls).toHaveLength(1);
+      expect(negotiateCalls[0].preferredCodec).toBe("H264");
+      expect(negotiateCalls[0].supportedModes).toContainEqual({
+        max_width: 1920,
+        max_height: 1200,
+        max_fps: 120,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("f006_live_hud_controls_rollback_on_rejection_and_reconcile_interleaved_out_of_order_commits", async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    stubViewerGlobals();
+
+    type Deferred<T> = {
+      resolve: (value: T) => void;
+      reject: (reason: unknown) => void;
+    };
+    const qualityCalls: Array<{ mode: string; deferred: Deferred<string | null> }> = [];
+    const resolutionCalls: Array<{ preset: string; deferred: Deferred<string | null> }> = [];
+    const fpsCalls: Array<{ fps: string; deferred: Deferred<string | null> }> = [];
+    const clipboardCalls: Array<{ enabled: boolean; deferred: Deferred<string | null> }> = [];
+
+    const makeDeferredControl = <T,>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (reason: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, deferred: { resolve, reject } };
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "get_session_bridge_info":
+          return {
+            session_id: "s-f006-live",
+            ws_url: "ws://127.0.0.1:45123",
+            ws_token: "test-token",
+            max_inflight: 4,
+          };
+        case "get_session_snapshot":
+          return makeActiveSessionSnapshot("s-f006-live");
+        case "get_local_info":
+          return baseLocalInfo;
+        case "get_preferences":
+          return basePrefs;
+        case "set_quality_mode": {
+          const d = makeDeferredControl<string | null>();
+          qualityCalls.push({ mode: String(args?.mode), deferred: d.deferred });
+          return d.promise;
+        }
+        case "set_resolution_preset": {
+          const d = makeDeferredControl<string | null>();
+          resolutionCalls.push({ preset: String(args?.preset), deferred: d.deferred });
+          return d.promise;
+        }
+        case "set_target_fps": {
+          const d = makeDeferredControl<string | null>();
+          fpsCalls.push({ fps: String(args?.fps), deferred: d.deferred });
+          return d.promise;
+        }
+        case "set_clipboard_enabled": {
+          const d = makeDeferredControl<string | null>();
+          clipboardCalls.push({ enabled: Boolean(args?.enabled), deferred: d.deferred });
+          return d.promise;
+        }
+        default:
+          return undefined;
+      }
+    });
+
+    const { container } = mount(<RemoteSessionWindow sessionId="s-f006-live" />);
+    await flushAsync();
+
+    // Open Quality / Resolution / FPS menu
+    await clickElement(
+      container.querySelector<HTMLButtonElement>('button[title="画质、分辨率与帧率"]')!
+    );
+
+    // 1. Single rejection rolls back Quality, Resolution, FPS, and Clipboard to hydrated confirmed values.
+    await clickElement(findButtonByText(container, "流畅 (低延迟)")!);
+    expect(findButtonByText(container, "流畅 (低延迟)")?.getAttribute("data-active")).toBe("true");
+    await act(async () => {
+      qualityCalls[0].deferred.reject(new Error("quality rpc failed"));
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "自动")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "流畅 (低延迟)")?.getAttribute("data-active")).toBe("false");
+    expect(container.textContent).toContain("切换画质失败：Error: quality rpc failed");
+
+    await clickElement(findButtonByText(container, "1080p")!);
+    expect(findButtonByText(container, "1080p")?.getAttribute("data-active")).toBe("true");
+    await act(async () => {
+      resolutionCalls[0].deferred.reject(new Error("resolution rpc failed"));
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "逻辑 1x")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "1080p")?.getAttribute("data-active")).toBe("false");
+    expect(container.textContent).toContain("切换分辨率失败：Error: resolution rpc failed");
+
+    await clickElement(findButtonByText(container, "120")!);
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("true");
+    await act(async () => {
+      fpsCalls[0].deferred.reject(new Error("fps rpc failed"));
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "60")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "120")?.getAttribute("data-active")).toBe("false");
+    expect(container.textContent).toContain("切换帧率失败：Error: fps rpc failed");
+
+    const clipboardOnBtn = container.querySelector<HTMLButtonElement>(
+      'button[title="双向剪贴板同步：已开启"]'
+    );
+    expect(clipboardOnBtn).not.toBeNull();
+    await clickElement(clipboardOnBtn!);
+    expect(container.querySelector('button[title="双向剪贴板同步：已暂停"]')).not.toBeNull();
+    await act(async () => {
+      clipboardCalls[0].deferred.reject(new Error("clipboard rpc failed"));
+    });
+    await flushAsync();
+    expect(container.querySelector('button[title="双向剪贴板同步：已开启"]')).not.toBeNull();
+    expect(container.textContent).toContain("设置剪贴板失败：Error: clipboard rpc failed");
+
+    // Persistence warnings keep the applied value instead of rolling back.
+    await clickElement(findButtonByText(container, "90")!);
+    await act(async () => {
+      fpsCalls[1].deferred.resolve("readonly prefs");
+    });
+    await flushAsync();
+    expect(findButtonByText(container, "90")?.getAttribute("data-active")).toBe("true");
+    expect(container.textContent).toContain("已应用于当前会话，但保存默认设置失败：readonly prefs");
+
+    // 2. Interleaved out-of-order settle for Quality:
+    //    Earlier ("Smooth") resolves AFTER later ("CrispText") rejects -> settles on "Smooth" (NOT stale "Auto")!
+    await clickElement(findButtonByText(container, "流畅 (低延迟)")!);
+    await clickElement(findButtonByText(container, "文字锐利 (瓦片)")!);
+    expect(qualityCalls).toHaveLength(3);
+    expect(qualityCalls[1].mode).toBe("Smooth");
+    expect(qualityCalls[2].mode).toBe("CrispText");
+
+    await act(async () => {
+      qualityCalls[2].deferred.reject(new Error("crisp failed"));
+    });
+    await flushAsync();
+
+    await act(async () => {
+      qualityCalls[1].deferred.resolve(null);
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "流畅 (低延迟)")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "自动")?.getAttribute("data-active")).toBe("false");
+    expect(findButtonByText(container, "文字锐利 (瓦片)")?.getAttribute("data-active")).toBe("false");
+
+    // 3. Interleaved out-of-order settle for Resolution:
+    //    Earlier ("Cap1080p") resolves AFTER later ("Native") rejects -> settles on "Cap1080p" (NOT stale "Logical1x")!
+    await clickElement(findButtonByText(container, "1080p")!);
+    await clickElement(findButtonByText(container, "原生")!);
+    expect(resolutionCalls).toHaveLength(3);
+    expect(resolutionCalls[1].preset).toBe("Cap1080p");
+    expect(resolutionCalls[2].preset).toBe("Native");
+
+    await act(async () => {
+      resolutionCalls[2].deferred.reject(new Error("native failed"));
+    });
+    await flushAsync();
+
+    await act(async () => {
+      resolutionCalls[1].deferred.resolve(null);
+    });
+    await flushAsync();
+
+    expect(findButtonByText(container, "1080p")?.getAttribute("data-active")).toBe("true");
+    expect(findButtonByText(container, "逻辑 1x")?.getAttribute("data-active")).toBe("false");
+    expect(findButtonByText(container, "原生")?.getAttribute("data-active")).toBe("false");
   });
 });

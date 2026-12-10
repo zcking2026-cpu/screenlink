@@ -109,6 +109,8 @@ fn default_service_mechanism() -> ServiceMechanism {
 struct CachedHostState {
     daemon_connected: bool,
     daemon_pid: Option<u32>,
+    active_daemon_instance_id: Option<u64>,
+    applied_daemon_prefs_revision: u64,
     snapshot: Option<HostDaemonSnapshot>,
     service_meta: Option<CachedServiceMeta>,
 }
@@ -208,6 +210,7 @@ pub struct AppState {
     pub ws_bridge: Arc<WsBridgeServer>,
     sessions: Arc<Mutex<HashMap<String, TrackedSession>>>,
     host_cache: Arc<Mutex<CachedHostState>>,
+    prefs_publish_lock: Mutex<()>,
     prefs_update_lock: tokio::sync::Mutex<()>,
     service_meta_refreshing: AtomicBool,
     shutdown_once: AtomicBool,
@@ -234,6 +237,7 @@ impl AppState {
             ws_bridge,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             host_cache: Arc::new(Mutex::new(CachedHostState::default())),
+            prefs_publish_lock: Mutex::new(()),
             prefs_update_lock: tokio::sync::Mutex::new(()),
             service_meta_refreshing: AtomicBool::new(false),
             shutdown_once: AtomicBool::new(false),
@@ -319,27 +323,88 @@ impl AppState {
         }
     }
 
-    fn apply_online_preferences_update(&self, prefs: AppPreferences) -> Result<AppPreferences, String> {
-        {
+    /// Commits a versioned daemon preference snapshot in strict total order under
+    /// `prefs_publish_lock`, updating `host_cache`, syncing `controller` in-memory preferences,
+    /// and invoking `emit_prefs` before releasing the lock.
+    ///
+    /// Returns `(authoritative_prefs, accepted_for_publish)`. Stale revisions or replies from a
+    /// superseded daemon instance are rejected without mutating `host_cache` or `controller` and
+    /// without invoking `emit_prefs`.
+    fn commit_daemon_preferences_ordered(
+        &self,
+        daemon_instance_id: u64,
+        revision: u64,
+        mut prefs: AppPreferences,
+        allow_new_instance: bool,
+        emit_prefs: impl FnOnce(&AppPreferences),
+    ) -> Result<(AppPreferences, bool), String> {
+        prefs.default_scale_mode =
+            sl_core::normalize_scale_mode(&prefs.default_scale_mode).to_string();
+
+        let _publish_guard = self
+            .prefs_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fallback_prefs = self.controller.get_preferences();
+
+        let decision = {
             let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut snap) = cache.snapshot {
-                snap.preferences = prefs.clone();
-                snap.local_info.display_name = prefs.display_name.clone();
-                snap.local_info.accepting_connections =
-                    snap.local_info.host_active && prefs.accepting_connections;
+            let prev_instance = cache.active_daemon_instance_id;
+            let prev_rev = cache.applied_daemon_prefs_revision;
+            let prev_prefs = cache.snapshot.as_ref().map(|s| s.preferences.clone());
+
+            let accepted = if allow_new_instance {
+                !(daemon_instance_id != 0
+                    && prev_instance == Some(daemon_instance_id)
+                    && revision < prev_rev)
+            } else if cache.daemon_connected {
+                prev_instance == Some(daemon_instance_id) && revision >= prev_rev
+            } else {
+                !(prev_instance == Some(daemon_instance_id) && revision < prev_rev)
+            };
+
+            if !accepted {
+                Err(prev_prefs.unwrap_or(fallback_prefs))
+            } else {
+                cache.active_daemon_instance_id = Some(daemon_instance_id);
+                cache.applied_daemon_prefs_revision = revision;
+                if let Some(ref mut snap) = cache.snapshot {
+                    snap.daemon_instance_id = daemon_instance_id;
+                    snap.preferences_revision = revision;
+                    snap.preferences = prefs.clone();
+                    snap.local_info.display_name = prefs.display_name.clone();
+                    snap.local_info.accepting_connections =
+                        snap.local_info.host_active && prefs.accepting_connections;
+                }
+                let should_publish = allow_new_instance
+                    || prev_instance != Some(daemon_instance_id)
+                    || revision > prev_rev
+                    || prev_prefs.as_ref() != Some(&prefs);
+                Ok(should_publish)
+            }
+        };
+
+        match decision {
+            Err(current) => Ok((current, false)),
+            Ok(should_publish) => {
+                // Daemon is the single writer to `preferences.json` while online.
+                self.controller
+                    .update_local_preferences(prefs.clone(), false)
+                    .map_err(|e| e.to_string())?;
+                if should_publish {
+                    emit_prefs(&prefs);
+                }
+                Ok((prefs, should_publish))
             }
         }
-        // Daemon is the single writer to `preferences.json` while online.
-        self.controller
-            .update_local_preferences(prefs.clone(), false)
-            .map_err(|e| e.to_string())?;
-        Ok(prefs)
     }
 
-    async fn update_preferences_locked(
+    pub async fn update_preferences_and_emit(
         &self,
         mut prefs: AppPreferences,
+        emit_prefs: impl FnOnce(&AppPreferences),
     ) -> Result<AppPreferences, String> {
+        let _guard = self.prefs_update_lock.lock().await;
         prefs.default_scale_mode =
             sl_core::normalize_scale_mode(&prefs.default_scale_mode).to_string();
 
@@ -351,8 +416,20 @@ impl AppState {
                 })
                 .await
             {
-                Ok(IpcResponsePayload::Ack) => {
-                    return self.apply_online_preferences_update(prefs);
+                Ok(IpcResponsePayload::PreferencesState {
+                    prefs: saved,
+                    daemon_instance_id,
+                    revision,
+                }) => {
+                    return self
+                        .commit_daemon_preferences_ordered(
+                            daemon_instance_id,
+                            revision,
+                            saved,
+                            false,
+                            emit_prefs,
+                        )
+                        .map(|(current, _)| current);
                 }
                 Ok(_) => {
                     return Err("unexpected IPC response for UpdatePreferences".to_string());
@@ -369,9 +446,14 @@ impl AppState {
             Ok(_lock) => {
                 // Hold `hostd.lock` across the direct disk write so `hostd` cannot start and
                 // load stale preferences concurrently.
+                let _publish_guard = self
+                    .prefs_publish_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 self.controller
                     .update_local_preferences(prefs.clone(), true)
                     .map_err(|e| e.to_string())?;
+                emit_prefs(&prefs);
                 Ok(prefs)
             }
             Err(HostIpcError::AlreadyRunning) => {
@@ -383,7 +465,19 @@ impl AppState {
                     .await;
                 conn.close();
                 match res {
-                    Ok(IpcResponsePayload::Ack) => self.apply_online_preferences_update(prefs),
+                    Ok(IpcResponsePayload::PreferencesState {
+                        prefs: saved,
+                        daemon_instance_id,
+                        revision,
+                    }) => self
+                        .commit_daemon_preferences_ordered(
+                            daemon_instance_id,
+                            revision,
+                            saved,
+                            false,
+                            emit_prefs,
+                        )
+                        .map(|(current, _)| current),
                     Ok(_) => Err("unexpected IPC response for UpdatePreferences".to_string()),
                     Err(
                         HostIpcError::NotRunning
@@ -398,17 +492,22 @@ impl AppState {
     }
 
     pub async fn update_preferences(&self, prefs: AppPreferences) -> Result<(), String> {
-        let _guard = self.prefs_update_lock.lock().await;
-        self.update_preferences_locked(prefs).await.map(|_| ())
+        self.update_preferences_and_emit(prefs, |_| {})
+            .await
+            .map(|_| ())
     }
 
     /// Applies a field-scoped [`PreferencesPatch`] under `self.prefs_update_lock`, sending
     /// `IpcRequest::PatchPreferences` to `screenlink-hostd` when online (or merging onto
     /// authoritative on-disk preferences under `hostd.lock` when offline) so only `Some(...)`
     /// fields are modified and concurrent external updates are never clobbered.
-    pub async fn apply_preferences_patch(
+    ///
+    /// Invokes `emit_prefs` synchronously under `prefs_publish_lock` ONLY when the resulting
+    /// preference revision is accepted (stale or old-instance replies never emit stale events).
+    pub async fn apply_preferences_patch_and_emit(
         &self,
         patch: PreferencesPatch,
+        emit_prefs: impl FnOnce(&AppPreferences),
     ) -> Result<AppPreferences, String> {
         let _guard = self.prefs_update_lock.lock().await;
 
@@ -420,8 +519,20 @@ impl AppState {
                 })
                 .await
             {
-                Ok(IpcResponsePayload::Preferences(saved)) => {
-                    return self.apply_online_preferences_update(saved);
+                Ok(IpcResponsePayload::PreferencesState {
+                    prefs: saved,
+                    daemon_instance_id,
+                    revision,
+                }) => {
+                    return self
+                        .commit_daemon_preferences_ordered(
+                            daemon_instance_id,
+                            revision,
+                            saved,
+                            false,
+                            emit_prefs,
+                        )
+                        .map(|(current, _)| current);
                 }
                 Ok(_) => {
                     return Err("unexpected IPC response for PatchPreferences".to_string());
@@ -447,9 +558,14 @@ impl AppState {
                 next.apply_patch(patch);
                 next.default_scale_mode =
                     sl_core::normalize_scale_mode(&next.default_scale_mode).to_string();
+                let _publish_guard = self
+                    .prefs_publish_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 self.controller
                     .update_local_preferences(next.clone(), true)
                     .map_err(|e| e.to_string())?;
+                emit_prefs(&next);
                 Ok(next)
             }
             Err(HostIpcError::AlreadyRunning) => {
@@ -457,9 +573,19 @@ impl AppState {
                 let res = conn.request(IpcRequest::PatchPreferences { patch }).await;
                 conn.close();
                 match res {
-                    Ok(IpcResponsePayload::Preferences(saved)) => {
-                        self.apply_online_preferences_update(saved)
-                    }
+                    Ok(IpcResponsePayload::PreferencesState {
+                        prefs: saved,
+                        daemon_instance_id,
+                        revision,
+                    }) => self
+                        .commit_daemon_preferences_ordered(
+                            daemon_instance_id,
+                            revision,
+                            saved,
+                            false,
+                            emit_prefs,
+                        )
+                        .map(|(current, _)| current),
                     Ok(_) => Err("unexpected IPC response for PatchPreferences".to_string()),
                     Err(
                         HostIpcError::NotRunning
@@ -471,6 +597,13 @@ impl AppState {
             }
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    pub async fn apply_preferences_patch(
+        &self,
+        patch: PreferencesPatch,
+    ) -> Result<AppPreferences, String> {
+        self.apply_preferences_patch_and_emit(patch, |_| {}).await
     }
 
     pub async fn list_discovered_peers_dto(&self) -> Vec<DiscoveredPeerInfo> {
@@ -709,90 +842,177 @@ impl AppState {
             .await
             .map_err(map_host_ipc_err)?;
         match resp {
-            IpcResponsePayload::Ack => {
-                let updated_prefs = {
-                    let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(ref mut snap) = cache.snapshot {
-                        snap.local_info.accepting_connections = accepting;
-                        snap.preferences.accepting_connections = accepting;
-                        Some(snap.preferences.clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(prefs) = updated_prefs {
-                    let _ = self.controller.update_local_preferences(prefs, false);
-                }
-                Ok(())
-            }
+            // Let the daemon's versioned `HostStateChanged` notification update `host_cache`,
+            // sync `controller`, and publish `PREFERENCES_CHANGED_TOPIC` + `HOST_DAEMON_STATE_TOPIC`
+            // in strict revision order rather than mutating cache directly from an unversioned Ack.
+            IpcResponsePayload::Ack => Ok(()),
             _ => Err("unexpected IPC response for SetAcceptingConnections".to_string()),
         }
     }
 
     /// Apply a notification from `HostIpcClient`, updating cached daemon state, toggling
-    /// passive LAN discovery fallback, syncing in-memory preferences, and returning any
-    /// `CoreEvent`s that should be forwarded to `CORE_EVENT_TOPIC`.
-    pub fn apply_host_notification(&self, notif: &HostClientNotification) -> Vec<CoreEvent> {
+    /// passive LAN discovery fallback, syncing in-memory preferences, invoking `emit_prefs`
+    /// synchronously under `prefs_publish_lock` for accepted preference updates, and returning
+    /// any `CoreEvent`s that should be forwarded to `CORE_EVENT_TOPIC`.
+    pub fn apply_host_notification_with_prefs(
+        &self,
+        notif: &HostClientNotification,
+        mut emit_prefs: impl FnMut(&AppPreferences),
+    ) -> Vec<CoreEvent> {
         match notif {
             HostClientNotification::Connected {
                 daemon_pid,
                 snapshot,
                 ..
             } => {
-                let prefs = snapshot.preferences.clone();
-                {
+                let mut incoming_prefs = snapshot.preferences.clone();
+                incoming_prefs.default_scale_mode =
+                    sl_core::normalize_scale_mode(&incoming_prefs.default_scale_mode).to_string();
+                let mut incoming_snap = snapshot.as_ref().clone();
+                incoming_snap.preferences = incoming_prefs.clone();
+
+                let _publish_guard = self
+                    .prefs_publish_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let fallback_prefs = self.controller.get_preferences();
+
+                let accepted_prefs = {
                     let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let same_instance_and_stale = incoming_snap.daemon_instance_id != 0
+                        && cache.active_daemon_instance_id
+                            == Some(incoming_snap.daemon_instance_id)
+                        && incoming_snap.preferences_revision < cache.applied_daemon_prefs_revision;
+
                     cache.daemon_connected = true;
                     cache.daemon_pid = Some(*daemon_pid);
-                    cache.snapshot = Some(snapshot.as_ref().clone());
-                }
+
+                    if same_instance_and_stale {
+                        let newer_prefs = cache
+                            .snapshot
+                            .as_ref()
+                            .map(|s| s.preferences.clone())
+                            .unwrap_or(fallback_prefs);
+                        incoming_snap.preferences = newer_prefs.clone();
+                        incoming_snap.local_info.display_name = newer_prefs.display_name.clone();
+                        incoming_snap.local_info.accepting_connections =
+                            incoming_snap.local_info.host_active
+                                && newer_prefs.accepting_connections;
+                        incoming_snap.preferences_revision = cache.applied_daemon_prefs_revision;
+                        cache.snapshot = Some(incoming_snap);
+                        None
+                    } else {
+                        cache.active_daemon_instance_id = Some(incoming_snap.daemon_instance_id);
+                        cache.applied_daemon_prefs_revision = incoming_snap.preferences_revision;
+                        cache.snapshot = Some(incoming_snap);
+                        Some(incoming_prefs)
+                    }
+                };
+
                 self.controller.set_passive_discovery_enabled(false);
-                if let Err(err) = self.controller.update_local_preferences(prefs, false) {
-                    warn!(%err, "failed to sync controller preferences from hostd snapshot");
+                if let Some(prefs) = accepted_prefs {
+                    if let Err(err) = self
+                        .controller
+                        .update_local_preferences(prefs.clone(), false)
+                    {
+                        warn!(%err, "failed to sync controller preferences from hostd snapshot");
+                    }
+                    emit_prefs(&prefs);
                 }
                 Vec::new()
             }
-            HostClientNotification::Resynced(snapshot) => {
-                let prefs = snapshot.preferences.clone();
+            HostClientNotification::Resynced(snapshot)
+            | HostClientNotification::Event(HostIpcEvent::HostStateChanged(snapshot)) => {
+                let is_resync = matches!(notif, HostClientNotification::Resynced(_));
+                let mut incoming_prefs = snapshot.preferences.clone();
+                incoming_prefs.default_scale_mode =
+                    sl_core::normalize_scale_mode(&incoming_prefs.default_scale_mode).to_string();
+                let mut incoming_snap = snapshot.as_ref().clone();
+                incoming_snap.preferences = incoming_prefs.clone();
+                let incoming_instance = incoming_snap.daemon_instance_id;
+                let incoming_rev = incoming_snap.preferences_revision;
                 let pid = self.host_client.daemon_pid();
-                {
+
+                let _publish_guard = self
+                    .prefs_publish_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let fallback_prefs = self.controller.get_preferences();
+
+                let (same_or_uninit, accepted_prefs, should_emit) = {
                     let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    cache.daemon_connected = true;
-                    if cache.daemon_pid.is_none() {
-                        cache.daemon_pid = pid;
+                    let prev_instance = cache.active_daemon_instance_id;
+                    let prev_rev = cache.applied_daemon_prefs_revision;
+                    let prev_prefs = cache.snapshot.as_ref().map(|s| s.preferences.clone());
+
+                    let same_or_uninit =
+                        prev_instance.is_none() || prev_instance == Some(incoming_instance);
+
+                    if !same_or_uninit {
+                        (false, None, false)
+                    } else if incoming_rev >= prev_rev {
+                        cache.daemon_connected = true;
+                        if cache.daemon_pid.is_none() {
+                            cache.daemon_pid = pid;
+                        }
+                        cache.active_daemon_instance_id = Some(incoming_instance);
+                        cache.applied_daemon_prefs_revision = incoming_rev;
+                        cache.snapshot = Some(incoming_snap);
+                        let should_emit = prev_instance.is_none()
+                            || incoming_rev > prev_rev
+                            || prev_prefs.as_ref() != Some(&incoming_prefs);
+                        (true, Some(incoming_prefs), should_emit)
+                    } else {
+                        // Same daemon instance, stale preferences revision: keep newer preferences
+                        // and derived local_info fields while still refreshing non-pref snapshot state.
+                        cache.daemon_connected = true;
+                        if cache.daemon_pid.is_none() {
+                            cache.daemon_pid = pid;
+                        }
+                        let newer_prefs = prev_prefs.unwrap_or(fallback_prefs);
+                        incoming_snap.preferences = newer_prefs.clone();
+                        incoming_snap.local_info.display_name = newer_prefs.display_name.clone();
+                        incoming_snap.local_info.accepting_connections =
+                            incoming_snap.local_info.host_active
+                                && newer_prefs.accepting_connections;
+                        incoming_snap.preferences_revision = prev_rev;
+                        cache.snapshot = Some(incoming_snap);
+                        (true, None, false)
                     }
-                    cache.snapshot = Some(snapshot.as_ref().clone());
+                };
+
+                if is_resync && same_or_uninit {
+                    self.controller.set_passive_discovery_enabled(false);
                 }
-                self.controller.set_passive_discovery_enabled(false);
-                if let Err(err) = self.controller.update_local_preferences(prefs, false) {
-                    warn!(%err, "failed to sync controller preferences on hostd resync");
+                if let Some(prefs) = accepted_prefs {
+                    if let Err(err) = self
+                        .controller
+                        .update_local_preferences(prefs.clone(), false)
+                    {
+                        if is_resync {
+                            warn!(%err, "failed to sync controller preferences on hostd resync");
+                        } else {
+                            warn!(%err, "failed to sync controller preferences from HostStateChanged");
+                        }
+                    }
+                    if should_emit {
+                        emit_prefs(&prefs);
+                    }
                 }
                 Vec::new()
             }
             HostClientNotification::Disconnected => {
                 {
+                    let _publish_guard = self
+                        .prefs_publish_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
                     cache.daemon_connected = false;
                     cache.daemon_pid = None;
                     cache.snapshot = None;
                 }
                 self.controller.set_passive_discovery_enabled(true);
-                Vec::new()
-            }
-            HostClientNotification::Event(HostIpcEvent::HostStateChanged(snapshot)) => {
-                let prefs = snapshot.preferences.clone();
-                let pid = self.host_client.daemon_pid();
-                {
-                    let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    cache.daemon_connected = true;
-                    if cache.daemon_pid.is_none() {
-                        cache.daemon_pid = pid;
-                    }
-                    cache.snapshot = Some(snapshot.as_ref().clone());
-                }
-                if let Err(err) = self.controller.update_local_preferences(prefs, false) {
-                    warn!(%err, "failed to sync controller preferences from HostStateChanged");
-                }
                 Vec::new()
             }
             HostClientNotification::Event(HostIpcEvent::Core(core_ev)) => {
@@ -805,6 +1025,13 @@ impl AppState {
                 vec![core_ev.as_ref().clone()]
             }
         }
+    }
+
+    /// Apply a notification from `HostIpcClient`, updating cached daemon state, toggling
+    /// passive LAN discovery fallback, syncing in-memory preferences, and returning any
+    /// `CoreEvent`s that should be forwarded to `CORE_EVENT_TOPIC`.
+    pub fn apply_host_notification(&self, notif: &HostClientNotification) -> Vec<CoreEvent> {
+        self.apply_host_notification_with_prefs(notif, |_| {})
     }
 
     fn assemble_host_service_status(&self, cache: &CachedHostState) -> HostServiceStatusDto {
@@ -879,6 +1106,18 @@ impl AppState {
         self.assemble_host_service_status(&cache)
     }
 
+    /// Builds and emits [`HostServiceStatusDto`] while holding `prefs_publish_lock` so
+    /// `HOST_DAEMON_STATE_TOPIC` payloads (which carry `preferences`) cannot overtake or reorder
+    /// against `PREFERENCES_CHANGED_TOPIC` emissions.
+    pub fn emit_cached_host_service_status(&self, emit: impl FnOnce(&HostServiceStatusDto)) {
+        let _publish_guard = self
+            .prefs_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dto = self.build_cached_host_service_status();
+        emit(&dto);
+    }
+
     /// Update cached autostart/binary metadata from a queried [`ServiceStatus`] and merge with
     /// live daemon state into [`HostServiceStatusDto`].
     pub fn build_host_service_status_from(&self, svc: ServiceStatus) -> HostServiceStatusDto {
@@ -891,10 +1130,35 @@ impl AppState {
         self.assemble_host_service_status(&cache)
     }
 
+    /// Updates cached service metadata and emits [`HostServiceStatusDto`] under
+    /// `prefs_publish_lock` so service-status updates share strict ordering with preference events.
+    pub fn build_and_emit_host_service_status_from(
+        &self,
+        svc: ServiceStatus,
+        emit: impl FnOnce(&HostServiceStatusDto),
+    ) -> HostServiceStatusDto {
+        let _publish_guard = self
+            .prefs_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dto = self.build_host_service_status_from(svc);
+        emit(&dto);
+        dto
+    }
+
     /// Refresh cached autostart/binary metadata via `ServiceManager::status()` off the hot path.
     /// Returns `Some(dto)` if the cached metadata changed (or was previously uninitialized), or
     /// `None` if a refresh is already in flight or the metadata is unchanged.
     pub async fn refresh_service_metadata(&self) -> Option<HostServiceStatusDto> {
+        self.refresh_service_metadata_and_emit(|_| {}).await
+    }
+
+    /// Refreshes cached service metadata and, if changed, emits [`HostServiceStatusDto`] under
+    /// `prefs_publish_lock` so it shares strict ordering with `PREFERENCES_CHANGED_TOPIC`.
+    pub async fn refresh_service_metadata_and_emit(
+        &self,
+        emit: impl FnOnce(&HostServiceStatusDto),
+    ) -> Option<HostServiceStatusDto> {
         if self
             .service_meta_refreshing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -912,13 +1176,23 @@ impl AppState {
 
         let svc = self.service_manager.status().await;
         let next_meta = CachedServiceMeta::from(&svc);
+        let _publish_guard = self
+            .prefs_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (changed, cache) = {
             let mut guard = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
             let changed = guard.service_meta.as_ref() != Some(&next_meta);
             guard.service_meta = Some(next_meta);
             (changed, guard.clone())
         };
-        changed.then(|| self.assemble_host_service_status(&cache))
+        if changed {
+            let dto = self.assemble_host_service_status(&cache);
+            emit(&dto);
+            Some(dto)
+        } else {
+            None
+        }
     }
 
     pub async fn build_host_service_status(&self) -> HostServiceStatusDto {
@@ -1571,12 +1845,35 @@ mod tests {
         assert!(local.device.accepting_connections);
         assert!(!state.controller.is_passive_discovery_enabled());
 
-        // Online host-admin RPCs route through `hostd` IPC and keep local cache & controller in sync.
+        // Online host-admin RPCs route through `hostd` IPC and keep local cache & controller in sync
+        // via the daemon's versioned `HostStateChanged` broadcast.
         state
             .set_accepting_connections(false)
             .await
             .expect("online set_accepting_connections(false)");
+        let mut emitted_after_toggle = Vec::new();
+        let saw_state_changed = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(notif) = host_ipc_rx.recv().await {
+                let is_state_changed = matches!(
+                    notif,
+                    HostClientNotification::Event(HostIpcEvent::HostStateChanged(_))
+                );
+                let _ = state.apply_host_notification_with_prefs(&notif, |prefs| {
+                    emitted_after_toggle.push(prefs.clone());
+                });
+                if is_state_changed {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("timed out waiting for HostStateChanged after set_accepting_connections");
+        assert!(saw_state_changed);
+        assert_eq!(emitted_after_toggle.len(), 1);
+        assert!(!emitted_after_toggle[0].accepting_connections);
         assert!(!state.local_info().device.accepting_connections);
+        assert!(!state.controller.get_preferences().accepting_connections);
         assert!(!host_runtime.local_device_info().accepting_connections);
 
         let mut new_prefs = state.get_preferences();
@@ -1916,6 +2213,8 @@ mod tests {
         // Connect notification updates live daemon_connected & daemon_pid synchronously without
         // needing an IPC probe, preserving cached autostart metadata.
         let snap = HostDaemonSnapshot {
+            daemon_instance_id: 1,
+            preferences_revision: 1,
             local_info: local_device,
             permissions: granted_permissions(),
             preferences: prefs.clone(),
@@ -2037,6 +2336,8 @@ mod tests {
         // Once connected to hostd, passive discovery is disabled and calling the fallback hook
         // again must NOT re-enable it.
         let snap = HostDaemonSnapshot {
+            daemon_instance_id: 1,
+            preferences_revision: 1,
             local_info: local_device,
             permissions: granted_permissions(),
             preferences: prefs,
@@ -2680,6 +2981,321 @@ mod tests {
         let on_disk = AppPreferences::load_or_default(&prefs_path).expect("reload disk prefs");
         assert!(!on_disk.accepting_connections);
         assert_eq!(on_disk.theme, "system");
+
+        state.shutdown().await;
+    }
+
+    fn make_versioned_snapshot(
+        local_device: &LocalDeviceInfo,
+        daemon_instance_id: u64,
+        preferences_revision: u64,
+        prefs: AppPreferences,
+    ) -> HostDaemonSnapshot {
+        let mut local_info = local_device.clone();
+        local_info.host_active = true;
+        local_info.display_name = prefs.display_name.clone();
+        local_info.accepting_connections = prefs.accepting_connections;
+        HostDaemonSnapshot {
+            daemon_instance_id,
+            preferences_revision,
+            local_info,
+            permissions: granted_permissions(),
+            preferences: prefs,
+            port_fallback: None,
+            last_elevation_notice: None,
+            active_incoming: None,
+            pending_approvals: Vec::new(),
+            trusted_peers: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_state_ignores_stale_revision_reply_after_newer_host_state_changed() {
+        let dir = tempdir().expect("create tempdir");
+        let base_prefs = AppPreferences::for_test(dir.path());
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), base_prefs.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let local_device = controller.local_device_info();
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        let instance_id = 1001;
+        let mut rev1_prefs = base_prefs.clone();
+        rev1_prefs.display_name = "Rev-1".to_string();
+        rev1_prefs.hud_pinned = false;
+        let _ = state.apply_host_notification(&HostClientNotification::Connected {
+            daemon_pid: 4100,
+            binary_version: "0.1.0".to_string(),
+            snapshot: Box::new(make_versioned_snapshot(
+                &local_device,
+                instance_id,
+                1,
+                rev1_prefs,
+            )),
+        });
+
+        // Newer HostStateChanged (rev 3) arrives first.
+        let mut rev3_prefs = base_prefs.clone();
+        rev3_prefs.display_name = "Rev-3-Newer".to_string();
+        rev3_prefs.hud_pinned = true;
+        rev3_prefs.default_scale_mode = "actual".to_string();
+        rev3_prefs.accepting_connections = false;
+        let mut emitted = Vec::new();
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Event(HostIpcEvent::HostStateChanged(Box::new(
+                make_versioned_snapshot(&local_device, instance_id, 3, rev3_prefs.clone()),
+            ))),
+            |prefs| emitted.push(prefs.clone()),
+        );
+        assert_eq!(emitted, vec![rev3_prefs.clone()]);
+        assert_eq!(state.get_preferences(), rev3_prefs);
+        assert_eq!(state.controller.get_preferences(), rev3_prefs);
+
+        // Stale older patch reply (rev 2) arrives after rev 3: MUST be ignored and NEVER emit.
+        let mut rev2_prefs = base_prefs.clone();
+        rev2_prefs.display_name = "Stale-Rev-2".to_string();
+        rev2_prefs.hud_pinned = false;
+        rev2_prefs.default_scale_mode = "fit".to_string();
+        rev2_prefs.accepting_connections = true;
+        let mut stale_reply_emitted = Vec::new();
+        let (authoritative, accepted) = state
+            .commit_daemon_preferences_ordered(instance_id, 2, rev2_prefs.clone(), false, |p| {
+                stale_reply_emitted.push(p.clone());
+            })
+            .expect("commit_daemon_preferences_ordered stale rev 2");
+        assert!(!accepted);
+        assert_eq!(authoritative, rev3_prefs);
+        assert!(stale_reply_emitted.is_empty());
+        assert_eq!(state.get_preferences(), rev3_prefs);
+        assert_eq!(state.controller.get_preferences(), rev3_prefs);
+        assert_eq!(state.local_info().device.display_name, "Rev-3-Newer");
+        assert!(!state.local_info().device.accepting_connections);
+
+        // Stale HostStateChanged (rev 2) also preserves newer preferences while updating
+        // non-preference fields (such as pending_approvals).
+        let peer_id = DeviceId::from_bytes([0x99; 32]);
+        let approval = HostApprovalRequest {
+            request_id: 501,
+            device_id: peer_id.clone(),
+            short_code: peer_id.short_code(),
+            display_name: "Waiting Peer".to_string(),
+            os_kind: OsKind::MacOS,
+            remote_ip: "127.0.0.1".to_string(),
+            expires_in_secs: 60,
+            is_trusted_peer: false,
+            has_active_session: false,
+        };
+        let mut stale_snap = make_versioned_snapshot(&local_device, instance_id, 2, rev2_prefs);
+        stale_snap.pending_approvals = vec![approval.clone()];
+        let mut stale_notif_emitted = Vec::new();
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Event(HostIpcEvent::HostStateChanged(Box::new(stale_snap))),
+            |p| stale_notif_emitted.push(p.clone()),
+        );
+        assert!(stale_notif_emitted.is_empty());
+        assert_eq!(state.get_preferences(), rev3_prefs);
+        assert_eq!(state.controller.get_preferences(), rev3_prefs);
+        assert_eq!(
+            state.build_cached_host_service_status().pending_approvals,
+            vec![approval]
+        );
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_ignores_old_daemon_instance_reply_after_restart() {
+        let dir = tempdir().expect("create tempdir");
+        let base_prefs = AppPreferences::for_test(dir.path());
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), base_prefs.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let local_device = controller.local_device_info();
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        let instance_a = 10_001;
+        let instance_b = 20_002;
+
+        let mut instance_a_prefs = base_prefs.clone();
+        instance_a_prefs.display_name = "Daemon-A-Rev5".to_string();
+        instance_a_prefs.hud_pinned = true;
+        instance_a_prefs.default_scale_mode = "actual".to_string();
+        let _ = state.apply_host_notification(&HostClientNotification::Connected {
+            daemon_pid: 5100,
+            binary_version: "0.1.0".to_string(),
+            snapshot: Box::new(make_versioned_snapshot(
+                &local_device,
+                instance_a,
+                5,
+                instance_a_prefs.clone(),
+            )),
+        });
+        assert_eq!(state.get_preferences(), instance_a_prefs);
+
+        // Daemon A exits and Daemon B starts with a new instance ID and revision 1.
+        let _ = state.apply_host_notification(&HostClientNotification::Disconnected);
+        let mut instance_b_prefs = base_prefs.clone();
+        instance_b_prefs.display_name = "Daemon-B-Rev1".to_string();
+        instance_b_prefs.hud_pinned = false;
+        instance_b_prefs.default_scale_mode = "fit".to_string();
+        let mut connected_emitted = Vec::new();
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Connected {
+                daemon_pid: 5200,
+                binary_version: "0.1.0".to_string(),
+                snapshot: Box::new(make_versioned_snapshot(
+                    &local_device,
+                    instance_b,
+                    1,
+                    instance_b_prefs.clone(),
+                )),
+            },
+            |p| connected_emitted.push(p.clone()),
+        );
+        assert_eq!(connected_emitted, vec![instance_b_prefs.clone()]);
+        assert_eq!(state.get_preferences(), instance_b_prefs);
+        assert_eq!(state.controller.get_preferences(), instance_b_prefs);
+
+        // Late reply from old Daemon A (even with higher revision 5 > 1) MUST be rejected!
+        let mut late_reply_emitted = Vec::new();
+        let (authoritative, accepted) = state
+            .commit_daemon_preferences_ordered(
+                instance_a,
+                5,
+                instance_a_prefs.clone(),
+                false,
+                |p| late_reply_emitted.push(p.clone()),
+            )
+            .expect("commit_daemon_preferences_ordered old instance");
+        assert!(!accepted);
+        assert_eq!(authoritative, instance_b_prefs);
+        assert!(late_reply_emitted.is_empty());
+        assert_eq!(state.get_preferences(), instance_b_prefs);
+        assert_eq!(state.controller.get_preferences(), instance_b_prefs);
+        assert_eq!(state.local_info().device.display_name, "Daemon-B-Rev1");
+
+        // Late HostStateChanged from old Daemon A (even rev 6) MUST also be ignored.
+        let mut late_event_emitted = Vec::new();
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Event(HostIpcEvent::HostStateChanged(Box::new(
+                make_versioned_snapshot(&local_device, instance_a, 6, instance_a_prefs),
+            ))),
+            |p| late_event_emitted.push(p.clone()),
+        );
+        assert!(late_event_emitted.is_empty());
+        assert_eq!(state.get_preferences(), instance_b_prefs);
+        assert_eq!(state.controller.get_preferences(), instance_b_prefs);
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_state_apply_host_notification_with_prefs_emits_on_connected_resynced_and_state_changed()
+    {
+        let dir = tempdir().expect("create tempdir");
+        let base_prefs = AppPreferences::for_test(dir.path());
+        let (controller, _ctrl_ev_rx) =
+            ControllerRuntime::start(dir.path().to_path_buf(), base_prefs.clone())
+                .await
+                .expect("start ControllerRuntime");
+        let local_device = controller.local_device_info();
+        let (host_client, _host_ipc_rx) = HostIpcClient::start(dir.path().to_path_buf());
+        let service_manager = ServiceManager::new(dir.path().to_path_buf(), None);
+        let ws_bridge = WsBridgeServer::start().await.expect("start WsBridgeServer");
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            Arc::new(controller),
+            Arc::new(host_client),
+            Arc::new(service_manager),
+            Arc::new(ws_bridge),
+        );
+
+        let instance_id = 30_003;
+        let mut emitted = Vec::new();
+
+        // 1. Connected -> emits initial daemon preferences.
+        let mut p1 = base_prefs.clone();
+        p1.display_name = "Bridge-Connected".to_string();
+        p1.accepting_connections = true;
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Connected {
+                daemon_pid: 6100,
+                binary_version: "0.1.0".to_string(),
+                snapshot: Box::new(make_versioned_snapshot(
+                    &local_device,
+                    instance_id,
+                    1,
+                    p1.clone(),
+                )),
+            },
+            |p| emitted.push(p.clone()),
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0], p1);
+
+        // 2. HostStateChanged (e.g. external CLI toggled accepting_connections & viewer scale) -> emits normalized prefs.
+        let mut p2_raw = p1.clone();
+        p2_raw.accepting_connections = false;
+        p2_raw.default_scale_mode = "ACTUAL".to_string();
+        let mut p2_expected = p2_raw.clone();
+        p2_expected.default_scale_mode = "actual".to_string();
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Event(HostIpcEvent::HostStateChanged(Box::new(
+                make_versioned_snapshot(&local_device, instance_id, 2, p2_raw),
+            ))),
+            |p| emitted.push(p.clone()),
+        );
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[1], p2_expected);
+        assert_eq!(state.get_preferences(), p2_expected);
+        assert_eq!(state.controller.get_preferences(), p2_expected);
+
+        // 3. Resynced (rev 3) -> emits updated preferences.
+        let mut p3 = p2_expected.clone();
+        p3.hud_pinned = true;
+        p3.target_fps = TargetFps::Fps120;
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Resynced(Box::new(make_versioned_snapshot(
+                &local_device,
+                instance_id,
+                3,
+                p3.clone(),
+            ))),
+            |p| emitted.push(p.clone()),
+        );
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted[2], p3);
+        assert_eq!(state.get_preferences(), p3);
+        assert_eq!(state.controller.get_preferences(), p3);
+
+        // 4. Duplicate HostStateChanged at rev 3 with identical prefs -> does not double-emit.
+        let _ = state.apply_host_notification_with_prefs(
+            &HostClientNotification::Event(HostIpcEvent::HostStateChanged(Box::new(
+                make_versioned_snapshot(&local_device, instance_id, 3, p3),
+            ))),
+            |p| emitted.push(p.clone()),
+        );
+        assert_eq!(emitted.len(), 3);
 
         state.shutdown().await;
     }

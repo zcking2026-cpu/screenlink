@@ -24,7 +24,6 @@ import {
   parseSlvfPacket,
 } from "../lib/slvfProtocol";
 import {
-  type AppPreferences,
   type AvcProfileSpec,
   type BatchSummary,
   type CaptureStatus,
@@ -40,6 +39,7 @@ import {
   type OsKind,
   type QualityMode,
   type ResolutionPreset,
+  type SessionSnapshot,
   type SessionTelemetry,
   type ShortcutId,
   type TargetFps,
@@ -587,6 +587,7 @@ export type LiveSettingKind = "display" | "resolution" | "fps";
 export interface LiveSettingsSessionContext {
   disposed: boolean;
   terminal: boolean;
+  sessionSettingsHydrated: boolean;
   hwFallbackDisabled: boolean;
   hostSupportsH264: boolean;
   displays: readonly DisplayInfo[];
@@ -656,7 +657,13 @@ export class SessionLiveSettingsCoordinator {
 
   async negotiateEnvelope(extraModes?: HwVideoModeCap[]): Promise<void> {
     const ctx = this.deps.getSessionContext();
-    if (ctx.disposed || ctx.terminal || ctx.hwFallbackDisabled || !ctx.hostSupportsH264) {
+    if (
+      !ctx.sessionSettingsHydrated ||
+      ctx.disposed ||
+      ctx.terminal ||
+      ctx.hwFallbackDisabled ||
+      !ctx.hostSupportsH264
+    ) {
       return;
     }
 
@@ -665,6 +672,7 @@ export class SessionLiveSettingsCoordinator {
       const probe = await this.deps.probeCapabilities(extraModes);
       const afterCtx = this.deps.getSessionContext();
       if (
+        !afterCtx.sessionSettingsHydrated ||
         afterCtx.disposed ||
         afterCtx.terminal ||
         afterCtx.hwFallbackDisabled ||
@@ -684,6 +692,7 @@ export class SessionLiveSettingsCoordinator {
         );
         const postCtx = this.deps.getSessionContext();
         if (
+          !postCtx.sessionSettingsHydrated ||
           postCtx.disposed ||
           postCtx.terminal ||
           postCtx.hwFallbackDisabled ||
@@ -715,6 +724,9 @@ export class SessionLiveSettingsCoordinator {
     fps: TargetFps
   ): Promise<void> {
     const ctx = this.deps.getSessionContext();
+    if (!ctx.sessionSettingsHydrated) {
+      return;
+    }
     const targetDisplay = ctx.displays.find((d) => d.id === displayId) ?? ctx.displays[0];
     const uncovered = computeUncoveredLiveMode({
       hwFallbackDisabled: ctx.hwFallbackDisabled,
@@ -735,15 +747,23 @@ export class SessionLiveSettingsCoordinator {
   }
 
   async applySwitchDisplay(displayId: number): Promise<boolean> {
-    const reqSeq = ++this.settingSeq.display;
     const ctx = this.deps.getSessionContext();
+    if (!ctx.sessionSettingsHydrated || ctx.disposed || ctx.terminal) {
+      return false;
+    }
+    const reqSeq = ++this.settingSeq.display;
     await this.ensureModeNegotiatedBeforeLiveChange(
       displayId,
       ctx.resolutionPreset,
       ctx.targetFps
     );
     const afterCtx = this.deps.getSessionContext();
-    if (afterCtx.disposed || afterCtx.terminal || reqSeq !== this.settingSeq.display) {
+    if (
+      !afterCtx.sessionSettingsHydrated ||
+      afterCtx.disposed ||
+      afterCtx.terminal ||
+      reqSeq !== this.settingSeq.display
+    ) {
       return false;
     }
     await this.deps.switchDisplay(displayId);
@@ -751,15 +771,23 @@ export class SessionLiveSettingsCoordinator {
   }
 
   async applyResolutionPreset(preset: ResolutionPreset): Promise<boolean> {
-    const reqSeq = ++this.settingSeq.resolution;
     const ctx = this.deps.getSessionContext();
+    if (!ctx.sessionSettingsHydrated || ctx.disposed || ctx.terminal) {
+      return false;
+    }
+    const reqSeq = ++this.settingSeq.resolution;
     await this.ensureModeNegotiatedBeforeLiveChange(
       ctx.requestedDisplayId,
       preset,
       ctx.targetFps
     );
     const afterCtx = this.deps.getSessionContext();
-    if (afterCtx.disposed || afterCtx.terminal || reqSeq !== this.settingSeq.resolution) {
+    if (
+      !afterCtx.sessionSettingsHydrated ||
+      afterCtx.disposed ||
+      afterCtx.terminal ||
+      reqSeq !== this.settingSeq.resolution
+    ) {
       return false;
     }
     const warning = await this.deps.setResolutionPreset(preset);
@@ -770,15 +798,23 @@ export class SessionLiveSettingsCoordinator {
   }
 
   async applyTargetFps(fps: TargetFps): Promise<boolean> {
-    const reqSeq = ++this.settingSeq.fps;
     const ctx = this.deps.getSessionContext();
+    if (!ctx.sessionSettingsHydrated || ctx.disposed || ctx.terminal) {
+      return false;
+    }
+    const reqSeq = ++this.settingSeq.fps;
     await this.ensureModeNegotiatedBeforeLiveChange(
       ctx.requestedDisplayId,
       ctx.resolutionPreset,
       fps
     );
     const afterCtx = this.deps.getSessionContext();
-    if (afterCtx.disposed || afterCtx.terminal || reqSeq !== this.settingSeq.fps) {
+    if (
+      !afterCtx.sessionSettingsHydrated ||
+      afterCtx.disposed ||
+      afterCtx.terminal ||
+      reqSeq !== this.settingSeq.fps
+    ) {
       return false;
     }
     const warning = await this.deps.setTargetFps(fps);
@@ -786,6 +822,71 @@ export class SessionLiveSettingsCoordinator {
       this.deps.onPersistenceWarning?.(warning);
     }
     return true;
+  }
+}
+
+export class OrderedLiveControlTracker<T> {
+  private _confirmed: T;
+  private seq = 0;
+  private confirmedSeq = 0;
+  private pending = new Set<number>();
+
+  constructor(initial: T) {
+    this._confirmed = initial;
+  }
+
+  get confirmed(): T {
+    return this._confirmed;
+  }
+
+  seed(value: T): void {
+    this.seq += 1;
+    this.confirmedSeq = this.seq;
+    this._confirmed = value;
+    this.pending.clear();
+  }
+
+  begin(): number {
+    this.seq += 1;
+    this.pending.add(this.seq);
+    return this.seq;
+  }
+
+  private hasNewerPending(seq: number): boolean {
+    for (const pendingSeq of this.pending) {
+      if (pendingSeq > seq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  succeed(seq: number, value: T): { shouldApply: boolean; value: T } {
+    this.pending.delete(seq);
+    if (seq > this.confirmedSeq) {
+      this.confirmedSeq = seq;
+      this._confirmed = value;
+    }
+    return {
+      shouldApply: !this.hasNewerPending(seq),
+      value: this._confirmed,
+    };
+  }
+
+  skip(seq: number): { shouldApply: boolean; value: T } {
+    this.pending.delete(seq);
+    return {
+      shouldApply: this.pending.size === 0,
+      value: this._confirmed,
+    };
+  }
+
+  fail(seq: number): { shouldApply: boolean; value: T } {
+    this.pending.delete(seq);
+    return {
+      shouldApply: !this.hasNewerPending(seq),
+      value: this._confirmed,
+    };
   }
 }
 
@@ -927,6 +1028,7 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   const [qualityMode, setQualityMode] = useState<QualityMode>("Auto");
   const [resolutionPreset, setResolutionPreset] = useState<ResolutionPreset>("Logical1x");
   const [targetFps, setTargetFps] = useState<TargetFps>("Fps60");
+  const [sessionSettingsHydrated, setSessionSettingsHydrated] = useState<boolean>(false);
   const [activePipeline, setActivePipeline] = useState<VideoPipelineKind>("Tile");
   const [appliedFps, setAppliedFps] = useState<number>(60);
   const [hwDecodeAccel, setHwDecodeAccel] = useState<HardwareAcceleration | null>(null);
@@ -977,6 +1079,11 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   const requestedDisplayIdRef = useRef<number>(0);
   const resolutionPresetRef = useRef<ResolutionPreset>("Logical1x");
   const targetFpsRef = useRef<TargetFps>("Fps60");
+  const sessionSettingsHydratedRef = useRef<boolean>(false);
+  const qualityTrackerRef = useRef(new OrderedLiveControlTracker<QualityMode>("Auto"));
+  const resolutionTrackerRef = useRef(new OrderedLiveControlTracker<ResolutionPreset>("Logical1x"));
+  const targetFpsTrackerRef = useRef(new OrderedLiveControlTracker<TargetFps>("Fps60"));
+  const clipboardTrackerRef = useRef(new OrderedLiveControlTracker<boolean>(true));
   const liveSettingsCoordinatorRef = useRef<SessionLiveSettingsCoordinator | null>(null);
   const initialHwProbeStartedRef = useRef<boolean>(false);
   const hwFallbackDisabledRef = useRef<boolean>(false);
@@ -1289,6 +1396,7 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       getSessionContext: () => ({
         disposed: disposedRef.current,
         terminal: isTerminalState(sessionStateRef.current),
+        sessionSettingsHydrated: sessionSettingsHydratedRef.current,
         hwFallbackDisabled: hwFallbackDisabledRef.current,
         hostSupportsH264: Boolean(capabilitiesRef.current?.supported_hw_codecs?.includes("H264")),
         displays: displaysRef.current,
@@ -1648,8 +1756,10 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
     let active = true;
     let unlisten: (() => void) | null = null;
     let unlistenPrefs: (() => void) | null = null;
+    let snapshotRetryTimer: number | null = null;
     let receivedLiveLifecycleEvent = false;
-    let hydratedInitialSettings = false;
+    sessionSettingsHydratedRef.current = false;
+    setSessionSettingsHydrated(false);
     let deferredActivation: {
       displays: DisplayInfo[];
       capabilities: HostCapabilities;
@@ -1694,7 +1804,7 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
             !initialHwProbeStartedRef.current &&
             payload.capabilities.supported_hw_codecs?.includes("H264")
           ) {
-            if (!hydratedInitialSettings) {
+            if (!sessionSettingsHydratedRef.current) {
               deferredActivation = {
                 displays: payload.displays,
                 capabilities: payload.capabilities,
@@ -1811,28 +1921,28 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       }
     };
 
-    const applyIncomingPreferences = (p: AppPreferences) => {
-      const nextScale = normalizeScaleMode(p.default_scale_mode);
-      const nextPinned = Boolean(p.hud_pinned);
-      setMapCmdToCtrlPref(p.map_cmd_to_ctrl);
-      setDefaultReceiveDir(p.receive_dir);
-      confirmedScaleModeRef.current = nextScale;
-      confirmedHudPinnedRef.current = nextPinned;
-      setScaleMode(nextScale);
-      setHudPinned(nextPinned);
-    };
-
     const init = async () => {
       const [coreUnlisten, prefsUnlisten] = await Promise.all([
         onCoreEvent(handleEvent),
         onPreferencesChanged((nextPrefs) => {
           if (!active) return;
           prefsEventSeqRef.current += 1;
-          scaleModeSeqRef.current += 1;
-          hudPinnedSeqRef.current += 1;
-          confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
-          confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
-          applyIncomingPreferences(nextPrefs);
+          setMapCmdToCtrlPref(nextPrefs.map_cmd_to_ctrl);
+          setDefaultReceiveDir(nextPrefs.receive_dir);
+          const nextScale = normalizeScaleMode(nextPrefs.default_scale_mode);
+          if (nextScale !== confirmedScaleModeRef.current) {
+            scaleModeSeqRef.current += 1;
+            confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
+            confirmedScaleModeRef.current = nextScale;
+            setScaleMode(nextScale);
+          }
+          const nextPinned = Boolean(nextPrefs.hud_pinned);
+          if (nextPinned !== confirmedHudPinnedRef.current) {
+            hudPinnedSeqRef.current += 1;
+            confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
+            confirmedHudPinnedRef.current = nextPinned;
+            setHudPinned(nextPinned);
+          }
         }),
       ]);
       if (!active) {
@@ -1844,25 +1954,68 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
       unlistenPrefs = prefsUnlisten;
 
       const fetchPrefsSeq = prefsEventSeqRef.current;
-      const [snapRes, prefsRes, localRes] = await Promise.allSettled([
-        tauriApi.getSessionSnapshot(sessionId),
-        tauriApi.getPreferences(),
-        tauriApi.getLocalInfo(),
-      ]);
-      if (!active) return;
+      const startScaleSeq = scaleModeSeqRef.current;
+      const startPinSeq = hudPinnedSeqRef.current;
 
-      if (localRes.status === "fulfilled") {
-        setLocalOs(localRes.value.os_kind);
-      }
+      const localTask = tauriApi
+        .getLocalInfo()
+        .then((info) => {
+          if (!active) return;
+          setLocalOs(info.os_kind);
+        })
+        .catch(() => {});
 
-      if (prefsRes.status === "fulfilled" && prefsEventSeqRef.current === fetchPrefsSeq) {
-        confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
-        confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
-        applyIncomingPreferences(prefsRes.value);
-      }
+      const prefsTask = tauriApi
+        .getPreferences()
+        .then((p) => {
+          if (!active || prefsEventSeqRef.current !== fetchPrefsSeq) return;
+          setMapCmdToCtrlPref(p.map_cmd_to_ctrl);
+          setDefaultReceiveDir(p.receive_dir);
+          if (scaleModeSeqRef.current === startScaleSeq) {
+            const nextScale = normalizeScaleMode(p.default_scale_mode);
+            confirmedScaleModeSeqRef.current = scaleModeSeqRef.current;
+            confirmedScaleModeRef.current = nextScale;
+            setScaleMode(nextScale);
+          }
+          if (hudPinnedSeqRef.current === startPinSeq) {
+            const nextPinned = Boolean(p.hud_pinned);
+            confirmedHudPinnedSeqRef.current = hudPinnedSeqRef.current;
+            confirmedHudPinnedRef.current = nextPinned;
+            setHudPinned(nextPinned);
+          }
+        })
+        .catch(() => {});
 
-      if (snapRes.status === "fulfilled") {
-        const snap = snapRes.value;
+      const snapshotTask = (async () => {
+        const MAX_SNAPSHOT_ATTEMPTS = 5;
+        const SNAPSHOT_RETRY_DELAY_MS = 120;
+        let snap: SessionSnapshot | null = null;
+        for (let attempt = 1; attempt <= MAX_SNAPSHOT_ATTEMPTS; attempt += 1) {
+          if (!active || disposedRef.current || isTerminalState(sessionStateRef.current)) {
+            return;
+          }
+          try {
+            snap = await tauriApi.getSessionSnapshot(sessionId);
+            break;
+          } catch {
+            if (
+              attempt >= MAX_SNAPSHOT_ATTEMPTS ||
+              !active ||
+              disposedRef.current ||
+              isTerminalState(sessionStateRef.current)
+            ) {
+              return;
+            }
+            await new Promise<void>((resolve) => {
+              snapshotRetryTimer = window.setTimeout(() => {
+                snapshotRetryTimer = null;
+                resolve();
+              }, SNAPSHOT_RETRY_DELAY_MS);
+            });
+          }
+        }
+        if (!snap || !active || disposedRef.current) return;
+
         if (!receivedLiveLifecycleEvent) {
           if (isTerminalState(snap.state)) {
             enterTerminalState(snap.state);
@@ -1905,6 +2058,10 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
         }
         setCaptureStatus(snap.capture_status);
         setTelemetry(snap.telemetry);
+        clipboardTrackerRef.current.seed(snap.clipboard_enabled);
+        qualityTrackerRef.current.seed(snap.quality_mode);
+        resolutionTrackerRef.current.seed(snap.resolution_preset);
+        targetFpsTrackerRef.current.seed(snap.target_fps);
         setClipboardEnabled(snap.clipboard_enabled);
         setQualityMode(snap.quality_mode);
         resolutionPresetRef.current = snap.resolution_preset;
@@ -1915,13 +2072,16 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
         if (snap.host_info) {
           void setCurrentWindowTitle(`ScreenLink — ${snap.host_info.display_name}`);
         }
-        hydratedInitialSettings = true;
+        sessionSettingsHydratedRef.current = true;
+        setSessionSettingsHydrated(true);
+
         const probeDisplays = deferredActivation?.displays ?? snap.displays;
         const probeCaps = deferredActivation?.capabilities ?? snap.capabilities;
         const probeDisplayId = deferredActivation?.displayId ?? snap.active_display_id;
         deferredActivation = null;
         if (
           (sessionStateRef.current === "Active" || snap.state === "Active") &&
+          !isTerminalState(sessionStateRef.current) &&
           !initialHwProbeStartedRef.current &&
           probeCaps?.supported_hw_codecs?.includes("H264")
         ) {
@@ -1936,31 +2096,18 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           );
           void negotiateHwVideoEnvelope(extras);
         }
-      } else {
-        hydratedInitialSettings = true;
-        if (
-          deferredActivation !== null &&
-          !initialHwProbeStartedRef.current &&
-          deferredActivation.capabilities.supported_hw_codecs?.includes("H264")
-        ) {
-          initialHwProbeStartedRef.current = true;
-          const maxTex = rendererRef.current?.maxTextureSizeLimit ?? maxTextureSizeRef.current;
-          const extras = collectDisplayExtraModes(
-            deferredActivation.displays,
-            resolutionPresetRef.current,
-            targetFpsRef.current,
-            maxTex,
-            deferredActivation.displayId
-          );
-          deferredActivation = null;
-          void negotiateHwVideoEnvelope(extras);
-        }
-      }
+      })();
+
+      await Promise.all([localTask, prefsTask, snapshotTask]);
     };
 
     void init();
     return () => {
       active = false;
+      if (snapshotRetryTimer !== null) {
+        window.clearTimeout(snapshotRetryTimer);
+        snapshotRetryTimer = null;
+      }
       unlisten?.();
       unlistenPrefs?.();
     };
@@ -2040,6 +2187,7 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   };
 
   const handleSwitchDisplay = async (displayId: number) => {
+    if (!sessionSettingsHydratedRef.current) return;
     requestedDisplayIdRef.current = displayId;
     inputRef.current?.focusIme();
     try {
@@ -2050,53 +2198,112 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
   };
 
   const handleSetQuality = async (mode: QualityMode) => {
+    if (!sessionSettingsHydratedRef.current) return;
+    const seq = qualityTrackerRef.current.begin();
     setQualityMode(mode);
     inputRef.current?.focusIme();
     try {
       const warning = await tauriApi.setQualityMode(sessionId, mode);
+      if (disposedRef.current) return;
+      const outcome = qualityTrackerRef.current.succeed(seq, mode);
+      if (outcome.shouldApply) {
+        setQualityMode(outcome.value);
+      }
       if (warning && warning.trim().length > 0) {
         showToast(`已应用于当前会话，但保存默认设置失败：${warning}`);
       }
     } catch (err) {
+      if (disposedRef.current) return;
+      const outcome = qualityTrackerRef.current.fail(seq);
+      if (outcome.shouldApply) {
+        setQualityMode(outcome.value);
+      }
       showToast(`切换画质失败：${String(err)}`);
     }
   };
 
   const handleSetResolution = async (preset: ResolutionPreset) => {
+    if (!sessionSettingsHydratedRef.current) return;
+    const coordinator = liveSettingsCoordinatorRef.current;
+    if (!coordinator) return;
+    const seq = resolutionTrackerRef.current.begin();
     resolutionPresetRef.current = preset;
     setResolutionPreset(preset);
     inputRef.current?.focusIme();
     try {
-      await liveSettingsCoordinatorRef.current?.applyResolutionPreset(preset);
+      const applied = await coordinator.applyResolutionPreset(preset);
+      if (disposedRef.current) return;
+      const outcome = applied
+        ? resolutionTrackerRef.current.succeed(seq, preset)
+        : resolutionTrackerRef.current.skip(seq);
+      if (outcome.shouldApply) {
+        resolutionPresetRef.current = outcome.value;
+        setResolutionPreset(outcome.value);
+      }
     } catch (err) {
+      if (disposedRef.current) return;
+      const outcome = resolutionTrackerRef.current.fail(seq);
+      if (outcome.shouldApply) {
+        resolutionPresetRef.current = outcome.value;
+        setResolutionPreset(outcome.value);
+      }
       showToast(`切换分辨率失败：${String(err)}`);
     }
   };
 
   const handleSetTargetFps = async (fps: TargetFps) => {
+    if (!sessionSettingsHydratedRef.current) return;
+    const coordinator = liveSettingsCoordinatorRef.current;
+    if (!coordinator) return;
+    const seq = targetFpsTrackerRef.current.begin();
     targetFpsRef.current = fps;
     setTargetFps(fps);
     inputRef.current?.focusIme();
     try {
-      await liveSettingsCoordinatorRef.current?.applyTargetFps(fps);
+      const applied = await coordinator.applyTargetFps(fps);
+      if (disposedRef.current) return;
+      const outcome = applied
+        ? targetFpsTrackerRef.current.succeed(seq, fps)
+        : targetFpsTrackerRef.current.skip(seq);
+      if (outcome.shouldApply) {
+        targetFpsRef.current = outcome.value;
+        setTargetFps(outcome.value);
+      }
     } catch (err) {
+      if (disposedRef.current) return;
+      const outcome = targetFpsTrackerRef.current.fail(seq);
+      if (outcome.shouldApply) {
+        targetFpsRef.current = outcome.value;
+        setTargetFps(outcome.value);
+      }
       showToast(`切换帧率失败：${String(err)}`);
     }
   };
 
   const handleToggleClipboard = async () => {
+    if (!sessionSettingsHydratedRef.current) return;
     const next = !clipboardEnabled;
+    const seq = clipboardTrackerRef.current.begin();
     setClipboardEnabled(next);
     inputRef.current?.focusIme();
     try {
       const warning = await tauriApi.setClipboardEnabled(sessionId, next);
+      if (disposedRef.current) return;
+      const outcome = clipboardTrackerRef.current.succeed(seq, next);
+      if (outcome.shouldApply) {
+        setClipboardEnabled(outcome.value);
+      }
       if (warning && warning.trim().length > 0) {
         showToast(`已应用于当前会话，但保存默认设置失败：${warning}`);
       } else {
         showToast(next ? "双向剪贴板同步已开启" : "双向剪贴板同步已暂停");
       }
     } catch (err) {
-      setClipboardEnabled(!next);
+      if (disposedRef.current) return;
+      const outcome = clipboardTrackerRef.current.fail(seq);
+      if (outcome.shouldApply) {
+        setClipboardEnabled(outcome.value);
+      }
       showToast(`设置剪贴板失败：${String(err)}`);
     }
   };
@@ -2175,7 +2382,6 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           pinned={hudPinned}
           onTogglePin={() => {
             const next = !hudPinned;
-            prefsEventSeqRef.current += 1;
             const actionSeq = ++hudPinnedSeqRef.current;
             setHudPinned(next);
             void tauriApi
@@ -2208,7 +2414,6 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           scaleMode={scaleMode}
           onToggleScaleMode={() => {
             const next: ScaleMode = scaleMode === "fit" ? "actual" : "fit";
-            prefsEventSeqRef.current += 1;
             const actionSeq = ++scaleModeSeqRef.current;
             setScaleMode(next);
             void tauriApi
@@ -2254,6 +2459,7 @@ export function RemoteSessionWindow({ sessionId }: RemoteSessionWindowProps) {
           onToggleFullscreen={() => void handleToggleFullscreen()}
           onDisconnect={() => void handleDisconnect()}
           onHoverChange={setHudHovering}
+          settingsReady={sessionSettingsHydrated}
         />
       )}
 

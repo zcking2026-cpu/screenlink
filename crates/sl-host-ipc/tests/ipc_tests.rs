@@ -360,6 +360,9 @@ async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
     assert_eq!(daemon_pid, std::process::id());
     assert!(!binary_version.is_empty());
     assert!(initial_snap.local_info.accepting_connections);
+    assert_eq!(initial_snap.daemon_instance_id, runtime.daemon_instance_id());
+    assert!(initial_snap.daemon_instance_id >= 1);
+    assert_eq!(initial_snap.preferences_revision, 1);
     assert_eq!(server.gui_subscriber_count(), 1);
 
     // CLI subscriber should NOT increment gui_subscriber_count.
@@ -385,6 +388,8 @@ async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
                 !snap.local_info.accepting_connections,
                 "HostStateChanged snapshot must reflect accepting_connections == false"
             );
+            assert_eq!(snap.daemon_instance_id, initial_snap.daemon_instance_id);
+            assert_eq!(snap.preferences_revision, 2);
         }
         other => panic!("expected HostStateChanged, got {other:?}"),
     }
@@ -410,13 +415,22 @@ async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
         other => panic!("expected Preferences payload, got {other:?}"),
     };
     prefs.display_name = "Updated-IPC-Host".into();
-    assert_eq!(
-        gui_conn
-            .request(IpcRequest::UpdatePreferences { prefs })
-            .await
-            .expect("UpdatePreferences RPC"),
-        IpcResponsePayload::Ack
-    );
+    let update_resp = gui_conn
+        .request(IpcRequest::UpdatePreferences { prefs })
+        .await
+        .expect("UpdatePreferences RPC");
+    match update_resp {
+        IpcResponsePayload::PreferencesState {
+            prefs: saved,
+            daemon_instance_id,
+            revision,
+        } => {
+            assert_eq!(saved.display_name, "Updated-IPC-Host");
+            assert_eq!(daemon_instance_id, initial_snap.daemon_instance_id);
+            assert_eq!(revision, 3);
+        }
+        other => panic!("expected PreferencesState payload, got {other:?}"),
+    }
 
     let prefs_event = tokio::time::timeout(Duration::from_secs(3), gui_conn.recv_event())
         .await
@@ -425,6 +439,8 @@ async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
     match prefs_event {
         HostIpcStreamItem::Event(HostIpcEvent::HostStateChanged(snap)) => {
             assert_eq!(snap.preferences.display_name, "Updated-IPC-Host");
+            assert_eq!(snap.daemon_instance_id, initial_snap.daemon_instance_id);
+            assert_eq!(snap.preferences_revision, 3);
         }
         other => panic!("expected HostStateChanged, got {other:?}"),
     }
@@ -440,13 +456,19 @@ async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
         .await
         .expect("PatchPreferences RPC");
     match patch_resp {
-        IpcResponsePayload::Preferences(saved) => {
+        IpcResponsePayload::PreferencesState {
+            prefs: saved,
+            daemon_instance_id,
+            revision,
+        } => {
             assert_eq!(saved.display_name, "Updated-IPC-Host");
             assert!(!saved.accepting_connections);
             assert!(saved.hud_pinned);
             assert_eq!(saved.default_scale_mode, "actual");
+            assert_eq!(daemon_instance_id, initial_snap.daemon_instance_id);
+            assert_eq!(revision, 4);
         }
-        other => panic!("expected Preferences payload, got {other:?}"),
+        other => panic!("expected PreferencesState payload, got {other:?}"),
     }
 
     let patch_event = tokio::time::timeout(Duration::from_secs(3), gui_conn.recv_event())
@@ -459,6 +481,8 @@ async fn authenticated_rpc_and_event_streaming_with_gui_subscriber_count() {
             assert!(!snap.preferences.accepting_connections);
             assert!(snap.preferences.hud_pinned);
             assert_eq!(snap.preferences.default_scale_mode, "actual");
+            assert_eq!(snap.daemon_instance_id, initial_snap.daemon_instance_id);
+            assert_eq!(snap.preferences_revision, 4);
         }
         other => panic!("expected HostStateChanged, got {other:?}"),
     }

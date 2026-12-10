@@ -889,24 +889,32 @@ async fn dispatch_request(
             shared.runtime.get_preferences(),
         )),
         IpcRequest::UpdatePreferences { prefs } => {
-            shared
+            let (saved, daemon_instance_id, revision) = shared
                 .runtime
-                .update_preferences(prefs)
+                .update_preferences_versioned(prefs)
                 .await
                 .map_err(|e| e.to_string())?;
             let snap = shared.runtime.snapshot().await;
             shared.broadcast_event(HostIpcEvent::HostStateChanged(Box::new(snap)));
-            Ok(IpcResponsePayload::Ack)
+            Ok(IpcResponsePayload::PreferencesState {
+                prefs: saved,
+                daemon_instance_id,
+                revision,
+            })
         }
         IpcRequest::PatchPreferences { patch } => {
-            let saved = shared
+            let (saved, daemon_instance_id, revision) = shared
                 .runtime
-                .patch_preferences(patch)
+                .patch_preferences_versioned(patch)
                 .await
                 .map_err(|e| e.to_string())?;
             let snap = shared.runtime.snapshot().await;
             shared.broadcast_event(HostIpcEvent::HostStateChanged(Box::new(snap)));
-            Ok(IpcResponsePayload::Preferences(saved))
+            Ok(IpcResponsePayload::PreferencesState {
+                prefs: saved,
+                daemon_instance_id,
+                revision,
+            })
         }
         IpcRequest::ShutdownDaemon => {
             // `daemon_shutdown_tx` is triggered by `handle_connection` immediately after the Ack

@@ -90,6 +90,7 @@ function MainAppWindow() {
   const [hostServiceBusy, setHostServiceBusy] = useState(false);
   const [hostServiceError, setHostServiceError] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
+  const [prefsVersion, setPrefsVersion] = useState(0);
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeerInfo[]>([]);
   const [trustedPeers, setTrustedPeers] = useState<TrustedPeerInfo[]>([]);
   const [approvalQueue, setApprovalQueue] = useState<HostApprovalRequest[]>([]);
@@ -111,6 +112,7 @@ function MainAppWindow() {
   const daemonStateEpochRef = useRef(0);
   const approvalDeltaEpochRef = useRef(0);
   const prefsEpochRef = useRef(0);
+  const latestAuthoritativePrefsRef = useRef<AppPreferences | null>(null);
   useEffect(() => {
     maxTextureSizeRef.current = probeWebGl2MaxTextureSize();
   }, []);
@@ -124,7 +126,9 @@ function MainAppWindow() {
       if (!options?.preservePrefs && status.preferences !== null) {
         prefsEpochRef.current += 1;
         const nextPrefs = status.preferences;
+        latestAuthoritativePrefsRef.current = nextPrefs;
         setPrefs((prev) => (prev && arePreferencesEqual(prev, nextPrefs) ? prev : nextPrefs));
+        setPrefsVersion((v) => v + 1);
         applyDocumentTheme(nextPrefs.theme);
       }
       if (status.daemon_connected) {
@@ -220,7 +224,10 @@ function MainAppWindow() {
             .getPreferences()
             .then((p) => {
               if (!active || prefsEpochRef.current !== fetchPrefsEpoch) return;
+              prefsEpochRef.current += 1;
+              latestAuthoritativePrefsRef.current = p;
               setPrefs((prev) => (prev && arePreferencesEqual(prev, p) ? prev : p));
+              setPrefsVersion((v) => v + 1);
               applyDocumentTheme(p.theme);
             })
             .catch(() => {});
@@ -336,7 +343,9 @@ function MainAppWindow() {
     const handlePreferencesChanged = (nextPrefs: AppPreferences) => {
       if (!active) return;
       prefsEpochRef.current += 1;
+      latestAuthoritativePrefsRef.current = nextPrefs;
       setPrefs((prev) => (prev && arePreferencesEqual(prev, nextPrefs) ? prev : nextPrefs));
+      setPrefsVersion((v) => v + 1);
       applyDocumentTheme(nextPrefs.theme);
     };
 
@@ -390,7 +399,10 @@ function MainAppWindow() {
           .getPreferences()
           .then((p) => {
             if (!active || prefsEpochRef.current !== startPrefsEpoch) return;
+            prefsEpochRef.current += 1;
+            latestAuthoritativePrefsRef.current = p;
             setPrefs((prev) => (prev && arePreferencesEqual(prev, p) ? prev : p));
+            setPrefsVersion((v) => v + 1);
             applyDocumentTheme(p.theme);
           })
           .catch(() => {}),
@@ -430,7 +442,10 @@ function MainAppWindow() {
             .getPreferences()
             .then((p) => {
               if (prefsEpochRef.current !== fetchPrefsEpoch) return;
+              prefsEpochRef.current += 1;
+              latestAuthoritativePrefsRef.current = p;
               setPrefs((prev) => (prev && arePreferencesEqual(prev, p) ? prev : p));
+              setPrefsVersion((v) => v + 1);
               applyDocumentTheme(p.theme);
             })
             .catch(() => {});
@@ -560,7 +575,9 @@ function MainAppWindow() {
     try {
       await tauriApi.updatePreferences(next);
       if (prefsEpochRef.current === commitEpoch) {
+        latestAuthoritativePrefsRef.current = next;
         setPrefs(next);
+        setPrefsVersion((v) => v + 1);
       }
       await refreshLocalAndPerms();
     } catch (err) {
@@ -579,9 +596,14 @@ function MainAppWindow() {
     }
     try {
       const saved = await tauriApi.patchPreferences(patch);
+      let authoritative = saved;
       if (prefsEpochRef.current === commitEpoch) {
+        latestAuthoritativePrefsRef.current = saved;
         setPrefs((prev) => (prev && arePreferencesEqual(prev, saved) ? prev : saved));
+        setPrefsVersion((v) => v + 1);
         applyDocumentTheme(saved.theme);
+      } else if (latestAuthoritativePrefsRef.current !== null) {
+        authoritative = latestAuthoritativePrefsRef.current;
       }
       if (
         patch.display_name !== undefined ||
@@ -589,9 +611,9 @@ function MainAppWindow() {
         patch.discovery_port !== undefined ||
         patch.accepting_connections !== undefined
       ) {
-        await refreshLocalAndPerms();
+        void refreshLocalAndPerms();
       }
-      return saved;
+      return authoritative;
     } catch (err) {
       if (prefsEpochRef.current === commitEpoch && patch.theme !== undefined) {
         applyDocumentTheme(prevTheme);
@@ -709,6 +731,7 @@ function MainAppWindow() {
           {activeTab === "preferences" && (
             <PreferencesView
               prefs={prefs}
+              prefsVersion={prefsVersion}
               localInfo={localInfo}
               permissions={permissions}
               hostService={hostService}

@@ -27,6 +27,10 @@ where
     Ok(normalize_scale_mode(&raw).to_string())
 }
 
+fn serialize_scale_mode<S: serde::Serializer>(raw: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(normalize_scale_mode(raw))
+}
+
 /// Normalizes persisted remote viewport scale mode to `"fit"` or `"actual"`.
 pub fn normalize_scale_mode(raw: &str) -> &'static str {
     if raw.eq_ignore_ascii_case("actual") {
@@ -53,7 +57,8 @@ pub struct AppPreferences {
     pub accepting_connections: bool,
     #[serde(
         default = "default_scale_mode",
-        deserialize_with = "deserialize_scale_mode"
+        deserialize_with = "deserialize_scale_mode",
+        serialize_with = "serialize_scale_mode"
     )]
     pub default_scale_mode: String,
     #[serde(default)]
@@ -398,5 +403,26 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(prefs.default_scale_mode, "fit");
+    }
+
+    #[test]
+    fn save_normalizes_scale_mode_in_raw_json_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("preferences.json");
+        let mut prefs = AppPreferences::for_test(dir.path());
+
+        prefs.default_scale_mode = "ACTUAL".to_string();
+        prefs.save(&path).expect("save ACTUAL scale mode");
+        let raw_actual: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read raw json"))
+                .expect("parse raw json");
+        assert_eq!(raw_actual["default_scale_mode"], "actual");
+
+        prefs.default_scale_mode = "bogus".to_string();
+        prefs.save(&path).expect("save bogus scale mode");
+        let raw_bogus: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read raw json"))
+                .expect("parse raw json");
+        assert_eq!(raw_bogus["default_scale_mode"], "fit");
     }
 }

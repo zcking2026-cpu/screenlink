@@ -90,9 +90,11 @@ fn should_emit_host_daemon_state(notif: &HostClientNotification) -> bool {
 fn spawn_service_metadata_refresh(app_handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Some(st) = app_handle.try_state::<AppState>() {
-            if let Some(dto) = st.refresh_service_metadata().await {
-                let _ = app_handle.emit(HOST_DAEMON_STATE_TOPIC, &dto);
-            }
+            let _ = st
+                .refresh_service_metadata_and_emit(|dto| {
+                    let _ = app_handle.emit(HOST_DAEMON_STATE_TOPIC, dto);
+                })
+                .await;
         }
     });
 }
@@ -217,7 +219,9 @@ pub fn run() {
 
                     let forwarded_events =
                         if let Some(st) = host_app_handle.try_state::<AppState>() {
-                            st.apply_host_notification(&notif)
+                            st.apply_host_notification_with_prefs(&notif, |prefs| {
+                                let _ = host_app_handle.emit(PREFERENCES_CHANGED_TOPIC, prefs);
+                            })
                         } else {
                             Vec::new()
                         };
@@ -232,8 +236,9 @@ pub fn run() {
 
                     if emit_daemon_state {
                         if let Some(st) = host_app_handle.try_state::<AppState>() {
-                            let status_dto = st.build_cached_host_service_status();
-                            let _ = host_app_handle.emit(HOST_DAEMON_STATE_TOPIC, &status_dto);
+                            st.emit_cached_host_service_status(|status_dto| {
+                                let _ = host_app_handle.emit(HOST_DAEMON_STATE_TOPIC, status_dto);
+                            });
                         }
                     }
 
@@ -371,6 +376,8 @@ mod tests {
             has_active_session: false,
         };
         let make_snapshot = |pending: Vec<HostApprovalRequest>| HostDaemonSnapshot {
+            daemon_instance_id: 1,
+            preferences_revision: 1,
             local_info: LocalDeviceInfo {
                 device_id: dummy_id.clone(),
                 short_code: dummy_id.short_code(),

@@ -93,6 +93,11 @@ pub enum IpcResponsePayload {
     Revoked(bool),
     Permissions(PermissionReport),
     Preferences(AppPreferences),
+    PreferencesState {
+        prefs: AppPreferences,
+        daemon_instance_id: u64,
+        revision: u64,
+    },
     Ack,
 }
 

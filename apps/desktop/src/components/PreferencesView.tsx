@@ -21,37 +21,9 @@ import {
   TrashIcon,
 } from "./Icons";
 
-function arePrefFieldValuesEqual<K extends keyof AppPreferences>(
-  key: K,
-  a: AppPreferences[K],
-  b: AppPreferences[K]
-): boolean {
-  if (key === "allowed_roots") {
-    const arrA = a as string[];
-    const arrB = b as string[];
-    return arrA.length === arrB.length && arrA.every((item, idx) => item === arrB[idx]);
-  }
-  return a === b;
-}
-
-function reconcileSavedPreferences(
-  base: AppPreferences,
-  patch: PreferencesPatch,
-  saved: AppPreferences,
-  currentAuthoritative: AppPreferences
-): AppPreferences {
-  const reconciled: AppPreferences = { ...currentAuthoritative };
-  for (const key of Object.keys(patch) as Array<keyof AppPreferences>) {
-    if (patch[key] === undefined) continue;
-    if (arePrefFieldValuesEqual(key, currentAuthoritative[key], base[key])) {
-      (reconciled as unknown as Record<string, unknown>)[key] = saved[key];
-    }
-  }
-  return reconciled;
-}
-
 interface PreferencesViewProps {
   prefs: AppPreferences | null;
+  prefsVersion?: number;
   localInfo: LocalInfoDto | null;
   permissions: PermissionReport | null;
   hostService: HostServiceStatusDto | null;
@@ -69,6 +41,7 @@ interface PreferencesViewProps {
 
 export function PreferencesView({
   prefs,
+  prefsVersion,
   localInfo,
   permissions,
   hostService,
@@ -113,7 +86,7 @@ export function PreferencesView({
     if (!dirtyQuicPortRef.current) {
       setQuicPortText(String(prefs.quic_port));
     }
-  }, [prefs]);
+  }, [prefs, prefsVersion]);
 
   if (!draft) {
     return (
@@ -164,29 +137,34 @@ export function PreferencesView({
         saved = optimisticMerged;
       }
       if (options?.clearIdentityDirty) {
-        if (displayNameEditSeqRef.current === startNameEditSeq) {
+        if (
+          patch.display_name !== undefined &&
+          displayNameEditSeqRef.current === startNameEditSeq
+        ) {
           dirtyDisplayNameRef.current = false;
         }
-        if (quicPortEditSeqRef.current === startPortEditSeq) {
+        if (patch.quic_port !== undefined && quicPortEditSeqRef.current === startPortEditSeq) {
           dirtyQuicPortRef.current = false;
         }
       }
-      const reconciled =
-        incomingPrefsSeqRef.current === startPrefsSeq
-          ? saved
-          : reconcileSavedPreferences(base, patch, saved, latestPrefsRef.current ?? saved);
-      latestPrefsRef.current = reconciled;
+      let authoritative: AppPreferences;
+      if (incomingPrefsSeqRef.current === startPrefsSeq) {
+        latestPrefsRef.current = saved;
+        authoritative = saved;
+      } else {
+        authoritative = latestPrefsRef.current ?? saved;
+      }
       setDraft((prev) => {
         const keepName = dirtyDisplayNameRef.current;
         const keepPort = dirtyQuicPortRef.current;
         return {
-          ...reconciled,
-          display_name: keepName && prev ? prev.display_name : reconciled.display_name,
-          quic_port: keepPort && prev ? prev.quic_port : reconciled.quic_port,
+          ...authoritative,
+          display_name: keepName && prev ? prev.display_name : authoritative.display_name,
+          quic_port: keepPort && prev ? prev.quic_port : authoritative.quic_port,
         };
       });
       if (!dirtyQuicPortRef.current) {
-        setQuicPortText(String(reconciled.quic_port));
+        setQuicPortText(String(authoritative.quic_port));
       }
       setSavedToast(true);
       window.setTimeout(() => setSavedToast(false), 1400);
@@ -271,18 +249,20 @@ export function PreferencesView({
   };
 
   const handleSaveIdentityAndPorts = async () => {
-    const port = clampPort(quicPortText, 27890);
-    const base = latestPrefsRef.current ?? draft;
-    const discPort = Math.max(1024, Math.min(65535, Number(base.discovery_port) || 27891));
-    setQuicPortText(String(port));
-    await persistPatch(
-      {
-        display_name: draft.display_name.trim() || "ScreenLink Device",
-        quic_port: port,
-        discovery_port: discPort,
-      },
-      { clearIdentityDirty: true }
-    );
+    if (savingRef.current) return;
+    const patch: PreferencesPatch = {};
+    if (dirtyDisplayNameRef.current) {
+      patch.display_name = draft.display_name.trim() || "ScreenLink Device";
+    }
+    if (dirtyQuicPortRef.current) {
+      const port = clampPort(quicPortText, 27890);
+      setQuicPortText(String(port));
+      patch.quic_port = port;
+    }
+    if (Object.keys(patch).length === 0) {
+      return;
+    }
+    await persistPatch(patch, { clearIdentityDirty: true });
   };
 
   const runServiceAction = async (action: () => Promise<void>) => {

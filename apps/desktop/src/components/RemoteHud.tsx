@@ -72,6 +72,7 @@ export interface RemoteHudProps {
   onToggleFullscreen: () => void;
   onDisconnect: () => void;
   onHoverChange: (hovering: boolean) => void;
+  settingsReady?: boolean;
   defaultOpenMenu?: RemoteHudOpenMenu;
   defaultShowTelemetryTip?: boolean;
 }
@@ -108,6 +109,7 @@ export function RemoteHud({
   onToggleFullscreen,
   onDisconnect,
   onHoverChange,
+  settingsReady = true,
   defaultOpenMenu = null,
   defaultShowTelemetryTip = false,
 }: RemoteHudProps) {
@@ -178,6 +180,9 @@ export function RemoteHud({
   }, [openMenu]);
 
   const toggleMenu = (menu: RemoteHudOpenMenu) => {
+    if (!settingsReady && (menu === "display" || menu === "quality")) {
+      return;
+    }
     setOpenMenu((prev) => (prev === menu ? null : menu));
   };
 
@@ -315,8 +320,9 @@ export function RemoteHud({
           <div className="relative">
             <button
               type="button"
+              disabled={!settingsReady}
               onClick={() => toggleMenu("display")}
-              className="sl-transition flex h-7 items-center gap-1 rounded-full px-2 text-[12px] text-white/85 hover:bg-white/12"
+              className="sl-transition flex h-7 items-center gap-1 rounded-full px-2 text-[12px] text-white/85 hover:bg-white/12 disabled:cursor-not-allowed disabled:opacity-45"
               style={{
                 background: openMenu === "display" ? "rgba(255,255,255,0.16)" : undefined,
               }}
@@ -338,11 +344,12 @@ export function RemoteHud({
                     <button
                       key={d.id}
                       type="button"
+                      disabled={!settingsReady}
                       onClick={() => {
                         onSwitchDisplay(d.id);
                         setOpenMenu(null);
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12px] text-white/90 hover:bg-white/12"
+                      className="flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12px] text-white/90 hover:bg-white/12 disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <div className="min-w-0">
                         <div className="truncate font-medium">
@@ -379,8 +386,9 @@ export function RemoteHud({
         <div className="relative">
           <button
             type="button"
+            disabled={!settingsReady}
             onClick={() => toggleMenu("quality")}
-            className="sl-transition flex h-7 w-7 items-center justify-center rounded-full text-white/85 hover:bg-white/12"
+            className="sl-transition flex h-7 w-7 items-center justify-center rounded-full text-white/85 hover:bg-white/12 disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               background: openMenu === "quality" ? "rgba(255,255,255,0.16)" : undefined,
             }}
@@ -407,8 +415,10 @@ export function RemoteHud({
                     <button
                       key={q.id}
                       type="button"
+                      disabled={!settingsReady}
+                      data-active={qualityMode === q.id}
                       onClick={() => onSetQualityMode(q.id)}
-                      className="flex items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] font-medium"
+                      className="flex items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                       style={{
                         background: qualityMode === q.id ? "#0a84ff" : "transparent",
                         color: qualityMode === q.id ? "#ffffff" : "rgba(255,255,255,0.78)",
@@ -434,8 +444,10 @@ export function RemoteHud({
                     <button
                       key={r.id}
                       type="button"
+                      disabled={!settingsReady}
+                      data-active={resolutionPreset === r.id}
                       onClick={() => onSetResolutionPreset(r.id)}
-                      className="rounded-[7px] py-1 text-[11.5px] font-medium"
+                      className="rounded-[7px] py-1 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                       style={{
                         background: resolutionPreset === r.id ? "#0a84ff" : "transparent",
                         color: resolutionPreset === r.id ? "#ffffff" : "rgba(255,255,255,0.75)",
@@ -460,8 +472,10 @@ export function RemoteHud({
                       <button
                         key={f.id}
                         type="button"
+                        disabled={!settingsReady}
+                        data-active={targetFps === f.id}
                         onClick={() => onSetTargetFps(f.id)}
-                        className="tabular-nums rounded-[7px] py-1 text-[11px] font-medium"
+                        className="tabular-nums rounded-[7px] py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                         style={{
                           background: targetFps === f.id ? "#0a84ff" : "transparent",
                           color: targetFps === f.id ? "#ffffff" : "rgba(255,255,255,0.78)",
@@ -473,8 +487,10 @@ export function RemoteHud({
                   </div>
                   <button
                     type="button"
+                    disabled={!settingsReady}
+                    data-active={targetFps === "MatchDisplay"}
                     onClick={() => onSetTargetFps("MatchDisplay")}
-                    className="tabular-nums flex items-center justify-center gap-1 rounded-[7px] py-1 text-[11.5px] font-medium"
+                    className="tabular-nums flex items-center justify-center gap-1 rounded-[7px] py-1 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                     style={{
                       background: targetFps === "MatchDisplay" ? "#0a84ff" : "transparent",
                       color: targetFps === "MatchDisplay" ? "#ffffff" : "rgba(255,255,255,0.8)",
@@ -499,8 +515,9 @@ export function RemoteHud({
         {/* Clipboard Toggle */}
         <button
           type="button"
+          disabled={!settingsReady}
           onClick={onToggleClipboard}
-          className="sl-transition flex h-7 w-7 items-center justify-center rounded-full"
+          className="sl-transition flex h-7 w-7 items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-45"
           style={{
             background: clipboardEnabled ? "rgba(10, 132, 255, 0.28)" : "transparent",
             color: clipboardEnabled ? "#5ac8fa" : "rgba(255, 255, 255, 0.72)",

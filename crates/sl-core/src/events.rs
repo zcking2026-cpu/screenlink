@@ -69,6 +69,10 @@ impl From<sl_transport::DiscoveredPeer> for RawDiscoveredPeer {
 /// Complete point-in-time state snapshot of [`crate::HostDaemonRuntime`] for IPC/GUI hydration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostDaemonSnapshot {
+    #[serde(default)]
+    pub daemon_instance_id: u64,
+    #[serde(default)]
+    pub preferences_revision: u64,
     pub local_info: LocalDeviceInfo,
     pub permissions: PermissionReport,
     pub preferences: AppPreferences,
